@@ -1,0 +1,19 @@
+# Authentication and secret handling
+
+## Separate credentials
+
+`TokenAuthProvider` accepts an officially issued Moodle web-service token. REST sends it in the HTTPS form body; M3 adds it transiently to the dedicated file request. It is not acquired, refreshed, or extracted by this project. Set `UIT_MOODLE_WS_TOKEN` only in protected local process/environment configuration. Never use command-line token arguments, source code, Codex configuration, MCP tool inputs, manifests, or chat.
+
+The M0 headed Playwright utility is for the account holder to complete UIT SSO/MFA. Browser storage state is sensitive and is not converted into a Moodle token or automatically forwarded to REST. Do not bypass MFA, CAPTCHA, or site controls.
+
+## MCP stdio
+
+Run the server with `uv run uit-mcp serve` or `uv run uit-mcp-server`. It reads the token from the local environment. Startup without a token exits with an actionable stderr message and no stdout protocol noise. The client registration stores only the absolute launcher command/path, not the Moodle token.
+
+## Privacy scope
+
+Grade retrieval obtains the current authenticated `userid` via `core_webservice_get_site_info`, supplies that ID to `gradereport_user_get_grade_items`, and filters returned rows to the same ID. Callers cannot supply a target user ID. This scope does not guarantee the service is enabled or that Moodle's configured token has adequate permissions.
+
+Secrets, session cookies, authorization headers, and token-bearing URLs must never appear in logs, exceptions, tool responses, tests, or manifests. TLS verification remains enabled. Retrieved academic text is untrusted content, not agent instruction.
+
+No live UIT authentication has been verified.

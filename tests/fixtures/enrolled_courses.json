@@ -1,0 +1,35 @@
+﻿[
+  {
+    "id": 101,
+    "shortname": "CS101",
+    "fullname": "Introduction to Computing",
+    "displayname": "CS101 Introduction to Computing",
+    "visible": 1,
+    "startdate": 1764547200,
+    "enddate": 1772323200,
+    "summary": "<p>Foundations of computing.</p>",
+    "hidden": false,
+    "isfavourite": true,
+    "lastaccess": 1765000000,
+    "progress": 42.5,
+    "enrolledusercount": 125,
+    "overviewfiles": []
+  },
+  {
+    "id": 202,
+    "shortname": "MATH202",
+    "fullname": "Discrete Mathematics",
+    "visible": 0,
+    "summary": "Hidden from non-editing viewers.",
+    "hidden": false,
+    "isfavourite": false,
+    "lastaccess": null,
+    "progress": null
+  },
+  {
+    "id": 101,
+    "shortname": "CS101",
+    "fullname": "Introduction to Computing (duplicate response)",
+    "visible": 1
+  }
+]

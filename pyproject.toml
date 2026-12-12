@@ -1,21 +1,22 @@
 [project]
 name = "uit-mcp"
 version = "0.1.0"
-description = "Add your description here"
+description = "Read-only local MCP integration for UIT Courses"
 readme = "README.md"
-authors = [
-    { name = "krm1dre4m", email = "khoi04042007@gmail.com" }
-]
-requires-python = ">=3.13"
+requires-python = ">=3.12"
+authors = []
 dependencies = [
     "httpx>=0.29.0",
-    "mcp[cli]>=2.3.0",
+    "mcp>=1.26.0,<2.0.0",
     "playwright>=1.66.0",
     "pydantic>=2.14.4",
 ]
 
 [project.scripts]
-uit-mcp = "uit_mcp:main"
+uit-mcp = "uit_mcp.cli:main"
+uit-mcp-server = "uit_mcp.mcp_server:run_server"
+uit-mcp-login = "uit_mcp.auth:main"
+uit-mcp-probe = "uit_mcp.probe:main"
 
 [build-system]
 requires = ["uv_build>=0.12.19,<0.13.0"]
@@ -26,3 +27,8 @@ dev = [
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
 ]
+
+
+[tool.pytest.ini_options]
+asyncio_mode = 'strict'
+asyncio_default_fixture_loop_scope = 'function'

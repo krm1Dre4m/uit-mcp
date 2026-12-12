@@ -1,0 +1,39 @@
+﻿[
+  {
+    "id": 1001,
+    "name": "General",
+    "visible": 1,
+    "section": 0,
+    "summary": "<p>Course overview with <a href=\"https://example.invalid/?token=private\">external link</a></p>",
+    "modules": [
+      {
+        "id": 5001,
+        "url": "https://courses.example.invalid/mod/resource/view.php?id=5001&wstoken=private",
+        "name": "Syllabus",
+        "instance": 7001,
+        "modname": "resource",
+        "modplural": "Files",
+        "visible": 1,
+        "availability": null,
+        "contents": [
+          {"type": "file", "filename": "syllabus.pdf", "filepath": "/", "filesize": 4096, "timemodified": 1765000000, "mimetype": "application/pdf", "fileurl": "https://courses.example.invalid/pluginfile.php/1/syllabus.pdf?token=secret"},
+          {"type": "file", "filename": "schedule.xlsx", "filepath": "/", "filesize": 2048, "timemodified": 1765000100, "mimetype": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "fileurl": "https://courses.example.invalid/pluginfile.php/1/schedule.xlsx?token=secret"}
+        ]
+      },
+      {"id": 5002, "name": "Course files", "instance": 7002, "modname": "folder", "visible": 1, "contents": []},
+      {"id": 5003, "name": "Project submission", "instance": 7003, "modname": "assign", "visible": 1, "availability": "{\"op\":\"&\",\"c\":[{\"type\":\"date\"}]}", "contents": []}
+    ]
+  },
+  {
+    "id": 1002,
+    "name": "Week 1",
+    "visible": 0,
+    "section": 1,
+    "summary": "Restricted section summary",
+    "modules": [
+      {"id": 5010, "name": "Reading page", "instance": 7010, "modname": "page", "visible": 1, "contents": []},
+      {"id": 5011, "name": "External reading", "instance": 7011, "modname": "url", "visible": 1, "contents": []},
+      {"id": 5012, "name": "Forum", "instance": 7012, "modname": "forum", "visible": 1, "contents": []}
+    ]
+  }
+]

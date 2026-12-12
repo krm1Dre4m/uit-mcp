@@ -1,0 +1,83 @@
+from __future__ import annotations
+
+import tempfile
+import os
+import sys
+from pathlib import Path
+
+import pytest
+from mcp import ClientSession
+from mcp.client.stdio import StdioServerParameters, stdio_client
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.asyncio
+async def test_real_mcp_stdio_subprocess_protocol_and_synthetic_tools() -> None:
+    diagnostics = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "tests.mcp_stdio_fixture"],
+        cwd=ROOT,
+        env={**os.environ, "UIT_MOODLE_WS_TOKEN": "", "PYTHONPATH": str(ROOT / "src") + os.pathsep + str(ROOT)},
+    )
+    async with stdio_client(params, errlog=diagnostics) as (read_stream, write_stream):
+        async with ClientSession(read_stream, write_stream) as session:
+            initialized = await session.initialize()
+            assert initialized.serverInfo.name == "UIT Courses MCP"
+            tools = (await session.list_tools()).tools
+            by_name = {tool.name: tool for tool in tools}
+            assert set(by_name) == {
+                "list_enrolled_courses", "get_course_contents", "get_assignments", "get_deadlines",
+                "get_announcements", "get_grades", "download_course_documents",
+            }
+            assert by_name["get_assignments"].inputSchema["properties"]["course_id"]["type"] == "integer"
+            assert all(tool.annotations.readOnlyHint for tool in tools)
+            assert all(tool.inputSchema.get("type") == "object" for tool in tools)
+            listed = await session.call_tool("list_enrolled_courses", {})
+            assert listed.isError is False
+            assert "Synthetic Course" in listed.structuredContent["result"][0].values()
+            assignment = await session.call_tool("get_assignments", {"course_id": 41})
+            assert assignment.isError is False
+            assert assignment.structuredContent["result"][0]["name"] == "Synthetic assignment"
+    # stdio_client closes stdin and waits for the subprocess, using its graceful shutdown path.
+    diagnostics.seek(0)
+    diagnostic_text = diagnostics.read().casefold()
+    assert "synthetic mcp fixture starting" in diagnostic_text
+    assert "synthetic mcp fixture stopped" in diagnostic_text
+    diagnostics.close()
+
+
+@pytest.mark.asyncio
+async def test_server_entrypoint_reports_missing_auth_without_stdout_protocol_noise() -> None:
+    import asyncio
+
+    env = {key: value for key, value in os.environ.items() if key != "UIT_MOODLE_WS_TOKEN"}
+    process = await asyncio.create_subprocess_exec(
+        "uv", "run", "--no-sync", "uit-mcp-server",
+        cwd=ROOT, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await process.communicate()
+    assert process.returncode == 2
+    assert stdout == b""
+    assert b"UIT_MOODLE_WS_TOKEN" in stderr
+
+
+@pytest.mark.asyncio
+async def test_documented_server_entrypoint_handshake_and_tool_discovery() -> None:
+    diagnostics = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
+    params = StdioServerParameters(
+        command=str(Path(os.environ["LOCALAPPDATA"]) / "Microsoft" / "WinGet" / "Links" / "uv.exe"),
+        args=["run", "--no-sync", "uit-mcp-server"],
+        cwd=ROOT,
+        env={**os.environ, "UIT_MOODLE_WS_TOKEN": "synthetic-not-used"},
+    )
+    async with stdio_client(params, errlog=diagnostics) as (read_stream, write_stream):
+        async with ClientSession(read_stream, write_stream) as session:
+            initialized = await session.initialize()
+            assert initialized.serverInfo.name == "UIT Courses MCP"
+            names = {tool.name for tool in (await session.list_tools()).tools}
+            assert "list_enrolled_courses" in names
+            assert "get_grades" in names
+    diagnostics.close()

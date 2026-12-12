@@ -1,0 +1,43 @@
+﻿# Python
+__pycache__/
+*.py[cod]
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Authentication state and local sensitive data
+.auth/
+auth-state/
+playwright/.auth/
+**/storage_state*.json
+**/session*.json
+**/cookies*.json
+*.pem
+*.key
+
+# Local probe output and synchronized data
+.local/
+data/
+reports/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Browser authentication state and downloaded documents
+auth-state.json
+storage/
+*.tmp
+*.temp

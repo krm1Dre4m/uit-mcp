@@ -1,0 +1,63 @@
+"""Configuration and safe handling of local authentication state."""
+
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from urllib.parse import urlparse
+
+from pydantic import BaseModel, Field, field_validator
+
+
+class Settings(BaseModel):
+    """Validated runtime configuration; never contains credentials or tokens."""
+
+    base_url: str = Field(default="https://courses.uit.edu.vn")
+    auth_state_path: Path = Field(default=Path(".auth/uit-state.json"))
+    storage_root: Path = Field(default=Path("storage"))
+    timeout_seconds: float = Field(default=20.0, gt=0, le=120)
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_base_url(cls, value: str) -> str:
+        parsed = urlparse(value)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+            raise ValueError("base_url must be an absolute HTTPS URL without embedded credentials")
+        return value.rstrip("/")
+
+    @field_validator("auth_state_path")
+    @classmethod
+    def validate_auth_state_path(cls, value: Path) -> Path:
+        if value.name in {"", ".", ".."}:
+            raise ValueError("auth_state_path must name a file")
+        return value
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        try:
+            timeout = float(os.getenv("UIT_MCP_TIMEOUT_SECONDS", "20"))
+        except ValueError as exc:
+            raise ValueError("UIT_MCP_TIMEOUT_SECONDS must be numeric") from None
+        return cls(
+            base_url=os.getenv("UIT_MCP_BASE_URL", "https://courses.uit.edu.vn"),
+            auth_state_path=Path(os.getenv("UIT_MCP_AUTH_STATE", ".auth/uit-state.json")),
+            storage_root=Path(os.getenv("UIT_MCP_STORAGE_ROOT", "storage")),
+            timeout_seconds=timeout,
+        )
+
+    def ensure_auth_state_parent(self) -> Path:
+        parent = self.auth_state_path.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        return parent
+
+
+def redact_text(value: str) -> str:
+    """Remove common secret-bearing fields before text is logged or displayed."""
+    patterns = (
+        r"(?i)\b(password|passwd|access_token|refresh_token|token|authorization|cookie|session)\s*[:=]\s*(?:bearer\s+)?[^\s,;]+",
+    )
+    result = re.sub(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+", "Bearer <redacted>", value)
+    for pattern in patterns:
+        result = re.sub(pattern, lambda match: match.group(1) + "=<redacted>", result)
+    return result
