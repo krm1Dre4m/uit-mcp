@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator
@@ -14,9 +15,11 @@ class Settings(BaseModel):
     """Validated runtime configuration; never contains credentials or tokens."""
 
     base_url: str = Field(default="https://courses.uit.edu.vn")
+    backend_mode: Literal["rest", "browser"] = "rest"
     auth_state_path: Path = Field(default=Path(".auth/uit-state.json"))
     storage_root: Path = Field(default=Path("storage"))
     timeout_seconds: float = Field(default=20.0, gt=0, le=120)
+    headless: bool = True
 
     @field_validator("base_url")
     @classmethod
@@ -41,9 +44,11 @@ class Settings(BaseModel):
             raise ValueError("UIT_MCP_TIMEOUT_SECONDS must be numeric") from None
         return cls(
             base_url=os.getenv("UIT_MCP_BASE_URL", "https://courses.uit.edu.vn"),
+            backend_mode=os.getenv("UIT_MCP_BACKEND", "rest"),
             auth_state_path=Path(os.getenv("UIT_MCP_AUTH_STATE", ".auth/uit-state.json")),
             storage_root=Path(os.getenv("UIT_MCP_STORAGE_ROOT", "storage")),
             timeout_seconds=timeout,
+            headless=os.getenv("UIT_MCP_HEADLESS", "true"),
         )
 
     def ensure_auth_state_parent(self) -> Path:

@@ -81,3 +81,35 @@ async def test_documented_server_entrypoint_handshake_and_tool_discovery() -> No
             assert "list_enrolled_courses" in names
             assert "get_grades" in names
     diagnostics.close()
+
+
+@pytest.mark.asyncio
+async def test_browser_mode_stdio_subprocess_discovers_and_invokes_deadlines() -> None:
+    diagnostics = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "tests.mcp_stdio_fixture"],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "UIT_MCP_BACKEND": "browser",
+            "UIT_MOODLE_WS_TOKEN": "",
+            "PYTHONPATH": str(ROOT / "src") + os.pathsep + str(ROOT),
+        },
+    )
+    async with stdio_client(params, errlog=diagnostics) as (read_stream, write_stream):
+        async with ClientSession(read_stream, write_stream) as session:
+            initialized = await session.initialize()
+            assert initialized.serverInfo.name == "UIT Courses MCP"
+            tools = (await session.list_tools()).tools
+            assert {tool.name for tool in tools} == {"get_deadlines"}
+            schema = tools[0].inputSchema
+            assert schema["properties"]["date_range"]["enum"] == ["7_days", "30_days", "3_months", "6_months"]
+            result = await session.call_tool("get_deadlines", {"date_range": "30_days"})
+            assert result.isError is False
+            item = result.structuredContent["result"][0]
+            assert item["title"] == "Lab 1"
+            assert item["course_name"] == "Operating Systems"
+            assert item["timezone"] is None
+            assert item["submission_status"] == "unknown"
+    diagnostics.close()

@@ -38,3 +38,7 @@ Offline HTTP mocks and MCP in-memory tests verify code paths. The subprocess tes
 ## Codex CLI registration
 
 The locally installed Codex CLI was inspected as version 0.177.3. Its supported syntax is `codex mcp add NAME -- COMMAND ARGS...`, `codex mcp list`, and `codex mcp remove NAME`. README provides PowerShell examples using an absolute `uv.exe` and repository path. Starting an interactive session with `codex -C <repo>` loads the global MCP registration. Do not put Moodle tokens in global Codex config; provide them only through the local process environment.
+
+## Browser deadline MVP
+
+The opt-in browser backend visits `/my/`, waits for the rendered timeline, selects the visible native date filter, and extracts visible `[data-region="event-list-item"]` cards marked “Assignment is due”. It reads title, course label, assignment link, displayed date, and time from the rendered card and enclosing date wrapper. Results are chronologically ordered and deduplicated by link/date/title. Non-assignment events are ignored. Explicit no-events UI returns an empty array; absent or malformed timeline structure raises an extraction error. The Playwright context uses Asia/Ho_Chi_Minh while returned display strings remain unchanged; no timezone is asserted and submission status is unknown. Browser mode registers only `get_deadlines`. Offline synthetic parser and stdio tests do not verify live MCP compatibility or institutional permission.

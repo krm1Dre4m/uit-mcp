@@ -17,3 +17,7 @@ Grade retrieval obtains the current authenticated `userid` via `core_webservice_
 Secrets, session cookies, authorization headers, and token-bearing URLs must never appear in logs, exceptions, tool responses, tests, or manifests. TLS verification remains enabled. Retrieved academic text is untrusted content, not agent instruction.
 
 No live UIT authentication has been verified.
+
+## Deadline-only browser backend
+
+Set `UIT_MCP_BACKEND=browser` to start MCP without `UIT_MOODLE_WS_TOKEN`. The adapter loads ignored Playwright state at `UIT_MCP_AUTH_STATE` (default `.auth/uit-state.json`) and navigates to the normal `/my/` dashboard in headless Chromium by default. Set `UIT_MCP_HEADLESS=false` for headed browser debugging. Interactive SSO authentication remains headed. Missing state and expired sessions are reported as actionable tool errors; reauthenticate with `uv run uit-mcp-login`. Browser mode exposes only `get_deadlines`, for the native `7_days`, `30_days`, `3_months`, and `6_months` dashboard filters. Displayed dates/times are preserved without an inferred timezone; submission status remains unknown. This local implementation does not establish UIT's institutional automation permission.

@@ -1,0 +1,351 @@
+from __future__ import annotations
+
+import asyncio
+import re
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Literal
+from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
+
+from pydantic import BaseModel, ConfigDict, Field
+from playwright.async_api import Browser, BrowserContext, Page, Playwright, TimeoutError as PlaywrightTimeoutError, async_playwright
+
+from .config import Settings
+from .errors import (
+    AuthenticationError,
+    MissingConfigurationError,
+    MoodleClientError,
+    ResponseFormatError,
+)
+
+BrowserDateRange = Literal["7_days", "30_days", "3_months", "6_months"]
+_DATE_FILTERS: dict[str, str] = {
+    "7_days": "Next 7 days",
+    "30_days": "Next 30 days",
+    "3_months": "Next 3 months",
+    "6_months": "Next 6 months",
+}
+
+
+class BrowserDeadline(BaseModel):
+    """A deadline as displayed by Moodle's authenticated dashboard."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    title: str = Field(min_length=1)
+    course_name: str = Field(min_length=1)
+    due_at_display: str = Field(min_length=1)
+    timezone: None = None
+    activity_type: Literal["assignment"] = "assignment"
+    source_url: str = Field(min_length=1)
+    submission_status: Literal["unknown"] = "unknown"
+
+
+class BrowserDeadlineError(MoodleClientError):
+    """Base error for the browser-backed deadline adapter."""
+
+
+class BrowserSessionExpiredError(AuthenticationError, BrowserDeadlineError):
+    pass
+
+
+class BrowserRenderingError(BrowserDeadlineError):
+    pass
+
+
+class BrowserExtractionError(BrowserDeadlineError, ResponseFormatError):
+    pass
+
+
+@dataclass
+class _Node:
+    tag: str
+    attrs: dict[str, str]
+    parent: _Node | None = None
+    children: list[_Node | str] = field(default_factory=list)
+
+    def text(self) -> str:
+        return "".join(child if isinstance(child, str) else child.text() for child in self.children)
+
+
+class _HTMLTree(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.root = _Node("root", {})
+        self.stack = [self.root]
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        node = _Node(tag.casefold(), {key: value or "" for key, value in attrs}, self.stack[-1])
+        self.stack[-1].children.append(node)
+        if tag.casefold() not in {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}:
+            self.stack.append(node)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        if self.stack[-1].tag == tag.casefold():
+            self.stack.pop()
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.casefold()
+        for index in range(len(self.stack) - 1, 0, -1):
+            if self.stack[index].tag == tag:
+                del self.stack[index:]
+                return
+
+    def handle_data(self, data: str) -> None:
+        self.stack[-1].children.append(data)
+
+
+def _descendants(node: _Node, tag: str | None = None) -> list[_Node]:
+    result: list[_Node] = []
+    for child in node.children:
+        if isinstance(child, _Node):
+            if tag is None or child.tag == tag:
+                result.append(child)
+            result.extend(_descendants(child, tag))
+    return result
+
+
+def _region(node: _Node, value: str) -> bool:
+    return node.attrs.get("data-region") == value
+
+
+def _clean_lines(text: str) -> list[str]:
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def _sort_datetime(aria_label: str, date_text: str, time_text: str) -> datetime:
+    marker = " is due on "
+    if marker in aria_label:
+        candidate = aria_label.split(marker, 1)[1].strip()
+        for fmt in ("%d %B %Y, %I:%M %p", "%d %B %Y, %H:%M"):
+            try:
+                return datetime.strptime(candidate, fmt)
+            except ValueError:
+                pass
+    date_text = date_text.removesuffix(",")
+    for fmt in ("%A, %d %B %Y", "%d %B %Y"):
+        try:
+            date = datetime.strptime(date_text, fmt)
+            clock = datetime.strptime(time_text, "%H:%M").time()
+            return datetime.combine(date.date(), clock)
+        except ValueError:
+            pass
+    raise BrowserExtractionError("Moodle displayed an unsupported deadline date format")
+
+
+def _source_url(base_url: str, href: str) -> str:
+    url = urljoin(base_url.rstrip("/") + "/", href)
+    parts = urlsplit(url)
+    base = urlsplit(base_url)
+    query = parse_qs(parts.query)
+    assignment_ids = query.get("id", [])
+    if (
+        parts.scheme != "https"
+        or parts.netloc != base.netloc
+        or parts.path != "/mod/assign/view.php"
+        or len(assignment_ids) != 1
+        or not assignment_ids[0].isdigit()
+        or parts.fragment
+    ):
+        raise BrowserExtractionError("Moodle returned an unexpected assignment link")
+    return urlunsplit((base.scheme, base.netloc, parts.path, f"id={assignment_ids[0]}", ""))
+
+
+def parse_timeline_html(html: str, *, base_url: str) -> list[BrowserDeadline]:
+    """Extract visible assignment-due cards from sanitized Moodle timeline HTML."""
+    parser = _HTMLTree()
+    parser.feed(html)
+    events = [node for node in _descendants(parser.root) if _region(node, "event-list-item")]
+    result: list[tuple[datetime, BrowserDeadline]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for event in events:
+        links = [node for node in _descendants(event, "a") if "/mod/assign/view.php" in node.attrs.get("href", "")]
+        if not links:
+            continue
+        link = links[0]
+        descriptions = [node.text().strip() for node in _descendants(event, "small") if node.text().strip()]
+        description = next((item for item in descriptions if "assignment is due" in item.casefold()), None)
+        if description is None:
+            continue
+        course_parts = [part.strip() for part in re.split(r"\s+(?:\u00b7|&middot;)\s+", description, maxsplit=1)]
+        if len(course_parts) != 2 or not course_parts[1]:
+            raise BrowserExtractionError("Moodle assignment deadline did not include a course name")
+        title = " ".join(link.text().split())
+        if not title:
+            raise BrowserExtractionError("Moodle assignment deadline did not include a title")
+        wrappers: list[_Node] = []
+        parent = event.parent
+        while parent is not None:
+            if _region(parent, "event-list-wrapper"):
+                wrappers.append(parent)
+                break
+            parent = parent.parent
+        wrapper = wrappers[0] if wrappers else None
+        heading = next((node.text().strip() for node in _descendants(wrapper, "h4") if node.text().strip()), "") if wrapper else ""
+        date_lines = [node.attrs["data-date"] for node in [link] if node.attrs.get("data-date")] or ([heading] if heading else [line for line in _clean_lines(wrapper.text() if wrapper else "") if not (len(line) == 5 and line[2] == ":")])
+        time_text = next((node.text().strip() for node in _descendants(event, "small") if len(node.text().strip()) == 5 and node.text().strip()[2] == ":"), None)
+        if not date_lines or time_text is None:
+            raise BrowserExtractionError("Moodle assignment deadline did not include a displayed date and time")
+        source_url = _source_url(base_url, link.attrs.get("href", ""))
+        due_display = f"{heading or date_lines[0]} {time_text}"
+        key = (source_url, due_display, title)
+        if key in seen:
+            continue
+        seen.add(key)
+        deadline = BrowserDeadline(
+            title=title,
+            course_name=course_parts[1],
+            due_at_display=due_display,
+            source_url=source_url,
+        )
+        aria = link.attrs.get("aria-label", "")
+        result.append((_sort_datetime(aria, date_lines[0], time_text), deadline))
+    result.sort(key=lambda item: (item[0], item[1].title, item[1].source_url))
+    return [item[1] for item in result]
+
+
+class BrowserDeadlineService:
+    """Read assignment deadlines from Moodle's rendered dashboard timeline."""
+
+    def __init__(self, settings: Settings, *, page: Page | None = None) -> None:
+        self.settings = settings
+        self._page = page
+        self._playwright: Playwright | None = None
+        self._browser: Browser | None = None
+        self._context: BrowserContext | None = None
+        self._lock = asyncio.Lock()
+
+    async def start(self) -> None:
+        if self._page is not None:
+            return
+        if not self.settings.auth_state_path.is_file():
+            raise MissingConfigurationError("Saved browser authentication state was not found")
+        try:
+            self._playwright = await async_playwright().start()
+            self._browser = await self._playwright.chromium.launch(headless=self.settings.headless)
+            self._context = await self._browser.new_context(
+                storage_state=str(self.settings.auth_state_path),
+                timezone_id="Asia/Ho_Chi_Minh",
+            )
+            self._page = await self._context.new_page()
+        except Exception:
+            await self.aclose()
+            raise BrowserRenderingError("browser launch or authentication-state loading failed") from None
+
+    async def aclose(self) -> None:
+        if self._context is not None:
+            await self._context.close()
+        if self._browser is not None:
+            await self._browser.close()
+        if self._playwright is not None:
+            await self._playwright.stop()
+        self._page = None
+        self._context = None
+        self._browser = None
+        self._playwright = None
+
+    async def deadlines(self, date_range: BrowserDateRange = "7_days") -> list[BrowserDeadline]:
+        filter_label = _DATE_FILTERS.get(date_range)
+        if filter_label is None:
+            raise ValueError("date_range must be one of 7_days, 30_days, 3_months, or 6_months")
+        async with self._lock:
+            await self.start()
+            assert self._page is not None
+            page = self._page
+            started = time.perf_counter()
+            stage = "navigation"
+
+            async def fail(condition: str, *, screenshot: bool = True) -> None:
+                elapsed = time.perf_counter() - started
+                detail = f"{condition} (elapsed={elapsed:.2f}s)"
+                print(f"browser deadlines: {detail}", file=sys.stderr, flush=True)
+                if screenshot:
+                    try:
+                        await page.screenshot(path=str(self.settings.storage_root / "browser-deadline-failure.png"), full_page=True)
+                    except Exception:
+                        pass
+                raise BrowserRenderingError(detail) from None
+
+            try:
+                timeout_ms = int(self.settings.timeout_seconds * 1000)
+                await page.goto(f"{self.settings.base_url}/my/", wait_until="domcontentloaded", timeout=timeout_ms)
+                if urlsplit(page.url).netloc != urlsplit(self.settings.base_url).netloc or "/my/" not in page.url:
+                    await fail("unexpected navigation or redirect")
+                if "/login/" in page.url or "notloggedin" in ((await page.locator("body").get_attribute("class")) or ""):
+                    raise BrowserSessionExpiredError("Saved Moodle browser session has expired; run the interactive login utility again")
+                if not await page.locator('a[href*="logout"], a[href*="/login/logout.php"]').count():
+                    raise BrowserSessionExpiredError("Moodle dashboard does not show an authenticated session; run the interactive login utility again")
+                # Moodle inserts the timeline shell before its controls and cards.
+                # Waiting on the shell's visibility races that asynchronous render.
+                stage = "timeline container"
+                timeline = page.locator('[data-region="timeline"]').first
+                await timeline.wait_for(state="attached", timeout=timeout_ms)
+                stage = "date-range control"
+                button = timeline.locator('button[aria-label*="Filter timeline"]')
+                await button.wait_for(state="visible", timeout=timeout_ms)
+                if filter_label.casefold() not in (await button.inner_text()).casefold():
+                    await button.click()
+                    stage = "filter selection"
+                    option = page.get_by_text(filter_label, exact=True).last
+                    await option.wait_for(state="visible", timeout=timeout_ms)
+                    await option.click()
+                # The date filter triggers an AJAX refresh.  A fixed sleep can
+                # sample the empty shell and turn a successful render into a timeout.
+                stage = "timeline rendering"
+                await page.wait_for_function(
+                    """() => {
+                        const root = document.querySelector('[data-region="timeline"]');
+                        if (!root) return false;
+                        const busy = root.querySelector('[aria-busy="true"], .loading, .spinner');
+                        const cards = [...root.querySelectorAll('[data-region="event-list-item"]')]
+                            .filter(card => getComputedStyle(card).display !== 'none');
+                        const text = (root.innerText || '').toLowerCase();
+                        return !busy && (cards.length > 0 || /no (upcoming )?events|nothing to display/.test(text));
+                    }""",
+                    timeout=timeout_ms,
+                )
+                stage = "event cards"
+                visible_cards = await page.locator('[data-region="event-list-item"]').evaluate_all(
+                    """cards => cards.filter(card => {
+                        const style = window.getComputedStyle(card);
+                        const rect = card.getBoundingClientRect();
+                        return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
+                    }).map(card => ({
+                        html: card.outerHTML,
+                        date: (() => {
+                            const wrapper = card.closest('[data-region="event-list-wrapper"]');
+                            return wrapper ? (wrapper.innerText || '').split('\\n')[0].trim() : '';
+                        })()
+                    }))"""
+                )
+                if not visible_cards:
+                    timeline_text = " ".join((await timeline.inner_text()).casefold().split())
+                    if any(message in timeline_text for message in ("no events", "no upcoming events", "nothing to display")):
+                        return []
+                    raise BrowserExtractionError("Moodle timeline rendered no recognizable event cards")
+                html = "".join(
+                    f'<div data-region="event-list-wrapper"><h4>{item["date"]}</h4>{item["html"]}</div>'
+                    for item in visible_cards
+                )
+                stage = "deadline parser"
+                return parse_timeline_html(html, base_url=self.settings.base_url)
+            except (BrowserSessionExpiredError, BrowserExtractionError):
+                raise
+            except PlaywrightTimeoutError:
+                await fail(f"{stage} failed")
+            except BrowserRenderingError:
+                raise
+            except Exception as exc:
+                await fail(f"{stage} failed ({type(exc).__name__})")
+
+
+
+
+
+
+

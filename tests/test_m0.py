@@ -17,8 +17,15 @@ def response(status_code: int, url: str, text: str, json_data: object | None = N
 
 def test_settings_accept_https_and_reject_http() -> None:
     assert Settings(base_url="https://example.test").base_url == "https://example.test"
+    assert Settings().headless is True
+    assert Settings(headless=False).headless is False
     with pytest.raises(ValueError):
         Settings(base_url="http://example.test")
+
+
+def test_headless_setting_reads_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("UIT_MCP_HEADLESS", "false")
+    assert Settings.from_env().headless is False
 
 
 def test_auth_state_parent_is_created(tmp_path: Path) -> None:

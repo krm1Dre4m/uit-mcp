@@ -33,3 +33,7 @@ Not implemented. Requires separate approval and opt-in design.
 - **Live UIT:** no authenticated calls made; no permissions, supported functions, automation policy, or version are confirmed.
 
 Stop on live calls, infrastructure installation, cross-process shared storage, or Moodle writes unless explicitly approved.
+
+## Browser deadline MVP
+
+A separate `UIT_MCP_BACKEND=browser` mode exposes only `get_deadlines` via the saved Playwright session and Moodle's native 7-day, 30-day, 3-month, and 6-month filters. Offline synthetic parser and MCP stdio tests are included. Live MCP invocation and institutional automation permission remain unverified; development authorization is not institutional permission.
