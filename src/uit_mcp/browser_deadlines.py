@@ -33,6 +33,41 @@ _DATE_FILTERS: dict[str, str] = {
     "3_months": "Next 3 months",
     "6_months": "Next 6 months",
 }
+_DATE_FILTER_VALUES: dict[str, str] = {
+    "7_days": "next7days",
+    "30_days": "next30days",
+    "3_months": "next3months",
+    "6_months": "next6months",
+}
+
+
+def _course_from_row(row: dict[str, object], *, base_url: str) -> Course | None:
+    """Normalize one course card/link returned by the rendered page."""
+    href = row.get("href")
+    if not isinstance(href, str) or not href:
+        return None
+    parsed = urlsplit(urljoin(base_url.rstrip("/") + "/", href))
+    values = parse_qs(parsed.query).get("id", [])
+    if (
+        parsed.scheme != "https"
+        or parsed.netloc != urlsplit(base_url).netloc
+        or parsed.path != "/course/view.php"
+        or len(values) != 1
+        or not values[0].isdigit()
+        or int(values[0]) <= 0
+    ):
+        return None
+    name = " ".join(str(row.get("name", "")).split())
+    if not name:
+        return None
+    return Course(id=int(values[0]), full_name=name, short_name=name)
+
+
+def _timeline_filter_active(
+    *, button_text: str, button_value: str, active_option_count: int, label: str, value: str
+) -> bool:
+    """Return whether Moodle already has the requested timeline filter."""
+    return bool(active_option_count) or label.casefold() in button_text.casefold() or value == button_value
 
 
 class BrowserDeadline(BaseModel):
@@ -254,6 +289,153 @@ class BrowserDeadlineService:
         self._browser = None
         self._playwright = None
 
+    async def authentication_status(self) -> bool:
+        """Verify the saved state against Moodle's rendered dashboard."""
+        async with self._lock:
+            if self._page is None and not self.settings.auth_state_path.is_file():
+                return False
+            await self.start()
+            assert self._page is not None
+            page = self._page
+            try:
+                await page.goto(
+                    f"{self.settings.base_url}/my/",
+                    wait_until="domcontentloaded",
+                    timeout=int(self.settings.timeout_seconds * 1000),
+                )
+            except PlaywrightTimeoutError:
+                raise BrowserRenderingError("Moodle authentication check timed out") from None
+            parsed = urlsplit(page.url)
+            if parsed.netloc != urlsplit(self.settings.base_url).netloc:
+                return False
+            if "/login/" in parsed.path or "notloggedin" in ((await page.locator("body").get_attribute("class")) or ""):
+                return False
+            return bool(await page.locator('a[href*="logout"], a[href*="/login/logout.php"]').count())
+
+    async def _select_all_courses_filter(self, page: Page) -> None:
+        """Reset the course overview filter/search before collecting cards."""
+        search = page.locator('input[type="search"], input[placeholder*="Search"]')
+        for index in range(await search.count()):
+            field = search.nth(index)
+            if await field.is_visible() and await field.input_value():
+                await field.fill("")
+        all_options = page.locator('[data-filter="all"], [data-value="all"]')
+        if not await all_options.count():
+            return
+        active = page.locator(
+            '[data-filter="all"][aria-selected="true"], '
+            '[data-filter="all"].active, [data-filter="all"].selected, '
+            '[data-value="all"][aria-selected="true"], [data-value="all"].active'
+        )
+        if await active.count():
+            return
+        buttons = page.locator(
+            '[data-region="course-overview"] button, '
+            '[data-region="course-content"] button, button'
+        )
+        opened = False
+        for index in range(await buttons.count()):
+            button = buttons.nth(index)
+            if not await button.is_visible():
+                continue
+            label = " ".join((await button.inner_text()).split()).casefold()
+            if label in {"all", "in progress", "future", "past", "starred", "removed from view"} or "filter" in label:
+                await button.click()
+                opened = True
+                break
+        if opened:
+            try:
+                await page.wait_for_function(
+                    """() => [...document.querySelectorAll('[data-filter="all"], [data-value="all"]')].some(element => {
+                        const style = getComputedStyle(element);
+                        return style.display !== 'none' && style.visibility !== 'hidden' &&
+                            element.getBoundingClientRect().width > 0;
+                    })""",
+                    timeout=int(self.settings.timeout_seconds * 1000),
+                )
+            except PlaywrightTimeoutError:
+                raise BrowserRenderingError("Moodle course filter menu did not render") from None
+        for index in range(await all_options.count()):
+            option = all_options.nth(index)
+            if await option.is_visible():
+                await option.click()
+                await page.wait_for_timeout(50)
+                return
+        raise BrowserRenderingError("Moodle course filter did not expose the All option")
+
+    async def _wait_for_course_page(self, page: Page, timeout_ms: int) -> None:
+        try:
+            await page.wait_for_function(
+                """() => {
+                    const cards = document.querySelectorAll(
+                    'a[href*="/course/view.php?id="], [data-course-id] a[href], [data-course-id][href], '
+                    '[data-courseid] a[href], [data-courseid][href]'
+                    );
+                    const text = (document.body?.innerText || '').toLowerCase();
+                    return cards.length > 0 || /no courses|no enrolled courses|no courses found|nothing to display/.test(text);
+                }""",
+                timeout=timeout_ms,
+            )
+        except PlaywrightTimeoutError:
+            raise BrowserRenderingError(
+                f"Moodle course page did not render cards or an explicit empty state (path={urlsplit(page.url).path})"
+            ) from None
+
+    async def _course_rows(self, page: Page) -> list[dict[str, object]]:
+        return await page.locator(
+            'a[href*="/course/view.php?id="], [data-course-id] a[href], [data-course-id][href], '
+            '[data-courseid] a[href], [data-courseid][href]'
+        ).evaluate_all(
+            """elements => [...new Set(elements)].map(element => {
+                const anchor = element.matches('a[href]') ? element : element.querySelector('a[href]');
+                const card = element.closest('[data-course-id], [data-courseid]');
+                return {
+                    href: anchor?.href || '',
+                    name: (anchor?.innerText || anchor?.getAttribute('aria-label') ||
+                        card?.getAttribute('data-course-name') || '').trim()
+                };
+            })"""
+        )
+
+    async def _load_all_course_cards(self, page: Page, timeout_ms: int) -> None:
+        """Drain Moodle's lazy "Show more" course pagination when present."""
+        while True:
+            more = page.locator(
+                '[data-action="showmore"], button:has-text("Show more"), a:has-text("Show more")'
+            )
+            visible_index = None
+            for index in range(await more.count()):
+                if await more.nth(index).is_visible():
+                    visible_index = index
+                    break
+            if visible_index is None:
+                return
+            before = await page.locator(
+                'a[href*="/course/view.php?id="], [data-course-id] a[href], [data-course-id][href], '
+                '[data-courseid] a[href], [data-courseid][href]'
+            ).count()
+            await more.nth(visible_index).click()
+            try:
+                await page.wait_for_function(
+                    """before => {
+                        const cards = document.querySelectorAll(
+                            'a[href*="/course/view.php?id="], [data-course-id] a[href], [data-course-id][href], '
+                            '[data-courseid] a[href], [data-courseid][href]'
+                        );
+                        const more = [...document.querySelectorAll(
+                            '[data-action="showmore"], button, a'
+                        )].find(element => /show more/i.test(element.innerText || '') &&
+                            getComputedStyle(element).display !== 'none');
+                        return cards.length > before || !more;
+                    }""",
+                    before,
+                    timeout=timeout_ms,
+                )
+            except PlaywrightTimeoutError:
+                raise BrowserRenderingError(
+                    f"Moodle course pagination did not render additional cards (path={urlsplit(page.url).path})"
+                ) from None
+
     async def deadlines(self, date_range: BrowserDateRange = "7_days") -> list[BrowserDeadline]:
         filter_label = _DATE_FILTERS.get(date_range)
         if filter_label is None:
@@ -293,12 +475,56 @@ class BrowserDeadlineService:
                 stage = "date-range control"
                 button = timeline.locator('button[aria-label*="Filter timeline"]')
                 await button.wait_for(state="visible", timeout=timeout_ms)
-                if filter_label.casefold() not in (await button.inner_text()).casefold():
+                filter_value = _DATE_FILTER_VALUES[date_range]
+                active = timeline.locator(
+                    f'[data-filter="{filter_value}"][aria-selected="true"], '
+                    f'[data-filter="{filter_value}"].active, '
+                    f'[data-filter="{filter_value}"].selected'
+                )
+                button_state = await button.evaluate(
+                    """button => ({
+                        text: (button.innerText || '').trim(),
+                        value: button.getAttribute('data-filter') || button.getAttribute('data-value') || button.getAttribute('value') || ''
+                    })"""
+                )
+                already_active = _timeline_filter_active(
+                    button_text=str(button_state["text"]),
+                    button_value=str(button_state["value"]),
+                    active_option_count=await active.count(),
+                    label=filter_label,
+                    value=filter_value,
+                )
+                if not already_active:
                     await button.click()
                     stage = "filter selection"
-                    option = page.get_by_text(filter_label, exact=True).last
-                    await option.wait_for(state="visible", timeout=timeout_ms)
-                    await option.click()
+                    option = page.locator(f'[data-filter="{filter_value}"], [data-value="{filter_value}"]')
+                    if await option.count():
+                        await page.wait_for_function(
+                            """value => [...document.querySelectorAll(
+                                `[data-filter="${value}"], [data-value="${value}"]`
+                            )].some(element => {
+                                const style = getComputedStyle(element);
+                                return style.display !== 'none' && style.visibility !== 'hidden' &&
+                                    element.getBoundingClientRect().width > 0;
+                            })""",
+                            filter_value,
+                            timeout=timeout_ms,
+                        )
+                    visible_index = None
+                    for index in range(await option.count()):
+                        if await option.nth(index).is_visible():
+                            visible_index = index
+                            break
+                    if visible_index is None:
+                        option = page.get_by_text(filter_label, exact=True)
+                        await option.last.wait_for(state="visible", timeout=timeout_ms)
+                        for index in range(await option.count()):
+                            if await option.nth(index).is_visible():
+                                visible_index = index
+                                break
+                    if visible_index is None:
+                        raise BrowserRenderingError("Moodle timeline filter option was not visible")
+                    await option.nth(visible_index).click()
                 # The date filter triggers an AJAX refresh.  A fixed sleep can
                 # sample the empty shell and turn a successful render into a timeout.
                 stage = "timeline rendering"
@@ -354,23 +580,60 @@ class BrowserDeadlineService:
             await self.start()
             assert self._page is not None
             page = self._page
-            await page.goto(f"{self.settings.base_url}/my/courses.php", wait_until="domcontentloaded", timeout=int(self.settings.timeout_seconds * 1000))
-            if "/login/" in page.url:
+            timeout_ms = int(self.settings.timeout_seconds * 1000)
+            await page.goto(f"{self.settings.base_url}/my/courses.php", wait_until="domcontentloaded", timeout=timeout_ms)
+            parsed = urlsplit(page.url)
+            course_paths = {"/my/courses.php", "/my/", "/my/index.php"}
+            if "/login/" in parsed.path or "notloggedin" in ((await page.locator("body").get_attribute("class")) or ""):
                 raise BrowserSessionExpiredError("Saved Moodle browser session has expired; run the interactive login utility again")
-            rows = await page.locator('a[href*="/course/view.php?id="]').evaluate_all("""links => links.map(a => ({href:a.href, name:(a.innerText || a.getAttribute('aria-label') || '').trim()}))""")
+            if parsed.netloc != urlsplit(self.settings.base_url).netloc or parsed.path not in course_paths:
+                raise BrowserRenderingError(f"Moodle course page redirected to {parsed.path}")
+            if not await page.locator('a[href*="logout"], a[href*="/login/logout.php"]').count():
+                raise BrowserSessionExpiredError("Moodle course page does not show an authenticated session; run the interactive login utility again")
+            await self._select_all_courses_filter(page)
+            await self._wait_for_course_page(page, timeout_ms)
+            await self._load_all_course_cards(page, timeout_ms)
             result: list[Course] = []
             seen: set[int] = set()
-            for row in rows:
-                parsed = urlsplit(row["href"])
-                values = parse_qs(parsed.query).get("id", [])
-                if parsed.netloc != urlsplit(self.settings.base_url).netloc or len(values) != 1 or not values[0].isdigit():
+            pending = [page.url]
+            visited: set[str] = set()
+            while pending:
+                target = pending.pop(0)
+                if target in visited:
                     continue
-                course_id = int(values[0])
-                name = " ".join(str(row.get("name", "")).split())
-                if course_id in seen or not name:
-                    continue
-                seen.add(course_id)
-                result.append(Course(id=course_id, full_name=name, short_name=name))
+                visited.add(target)
+                if target != page.url:
+                    await page.goto(target, wait_until="domcontentloaded", timeout=timeout_ms)
+                    current = urlsplit(page.url)
+                    if "/login/" in current.path:
+                        raise BrowserSessionExpiredError("Saved Moodle browser session has expired; run the interactive login utility again")
+                    if current.netloc != urlsplit(self.settings.base_url).netloc or current.path not in course_paths:
+                        raise BrowserRenderingError(f"Moodle course page redirected to {current.path}")
+                    await self._select_all_courses_filter(page)
+                    await self._wait_for_course_page(page, timeout_ms)
+                    await self._load_all_course_cards(page, timeout_ms)
+                for row in await self._course_rows(page):
+                    course = _course_from_row(row, base_url=self.settings.base_url)
+                    if course is not None and course.id not in seen:
+                        seen.add(course.id)
+                        result.append(course)
+                pagination = await page.locator(
+                    'nav.pagination a[href], [data-region="paging-bar"] a[href], '
+                    'a[href*="/my/courses.php?page="]'
+                ).evaluate_all("links => links.map(link => link.href)")
+                for href in pagination:
+                    next_url = urlsplit(href)
+                    if next_url.netloc == urlsplit(self.settings.base_url).netloc and next_url.path in course_paths and href not in visited and href not in pending:
+                        pending.append(href)
+            if not result:
+                body = " ".join((await page.locator("body").inner_text()).casefold().split())
+                if not any(message in body for message in ("no courses", "no enrolled courses", "no courses found", "nothing to display")):
+                    link_count = await page.locator('a[href*="/course/view.php?id="]').count()
+                    card_count = await page.locator('[data-course-id], [data-courseid], [data-region="course-content"]').count()
+                    raise BrowserExtractionError(
+                        f"Moodle course page rendered no course cards (path={urlsplit(page.url).path}, "
+                        f"course_links={link_count}, course_regions={card_count})"
+                    )
             return result
 
     async def course_contents(self, course_id: int) -> dict[str, object]:
