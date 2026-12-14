@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from playwright.async_api import Browser, BrowserContext, Page, Playwright, TimeoutError as PlaywrightTimeoutError, async_playwright
 
 from .config import Settings
+from .course_models import Course
 from .errors import (
     AuthenticationError,
     MissingConfigurationError,
@@ -275,7 +276,7 @@ class BrowserDeadlineService:
                 timeout_ms = int(self.settings.timeout_seconds * 1000)
                 await page.goto(f"{self.settings.base_url}/my/", wait_until="domcontentloaded", timeout=timeout_ms)
                 if urlsplit(page.url).netloc != urlsplit(self.settings.base_url).netloc or "/my/" not in page.url:
-                    await fail("unexpected navigation or redirect")
+                    await fail(f"unexpected navigation or redirect to {urlsplit(page.url).path}")
                 if "/login/" in page.url or "notloggedin" in ((await page.locator("body").get_attribute("class")) or ""):
                     raise BrowserSessionExpiredError("Saved Moodle browser session has expired; run the interactive login utility again")
                 if not await page.locator('a[href*="logout"], a[href*="/login/logout.php"]').count():
@@ -342,6 +343,44 @@ class BrowserDeadlineService:
                 raise
             except Exception as exc:
                 await fail(f"{stage} failed ({type(exc).__name__})")
+
+    async def courses(self) -> list[Course]:
+        """Extract enrolled course links from Moodle's rendered course index."""
+        async with self._lock:
+            await self.start()
+            assert self._page is not None
+            page = self._page
+            await page.goto(f"{self.settings.base_url}/my/courses.php", wait_until="domcontentloaded", timeout=int(self.settings.timeout_seconds * 1000))
+            if "/login/" in page.url:
+                raise BrowserSessionExpiredError("Saved Moodle browser session has expired; run the interactive login utility again")
+            rows = await page.locator('a[href*="/course/view.php?id="]').evaluate_all("""links => links.map(a => ({href:a.href, name:(a.innerText || a.getAttribute('aria-label') || '').trim()}))""")
+            result: list[Course] = []
+            seen: set[int] = set()
+            for row in rows:
+                parsed = urlsplit(row["href"])
+                values = parse_qs(parsed.query).get("id", [])
+                if parsed.netloc != urlsplit(self.settings.base_url).netloc or len(values) != 1 or not values[0].isdigit():
+                    continue
+                course_id = int(values[0])
+                name = " ".join(str(row.get("name", "")).split())
+                if course_id in seen or not name:
+                    continue
+                seen.add(course_id)
+                result.append(Course(id=course_id, full_name=name, short_name=name))
+            return result
+
+    async def course_contents(self, course_id: int) -> dict[str, object]:
+        if not isinstance(course_id, int) or isinstance(course_id, bool) or course_id <= 0:
+            raise ValueError("course_id must be a positive integer")
+        async with self._lock:
+            await self.start()
+            assert self._page is not None
+            page = self._page
+            await page.goto(f"{self.settings.base_url}/course/view.php?id={course_id}", wait_until="domcontentloaded", timeout=int(self.settings.timeout_seconds * 1000))
+            if "/login/" in page.url:
+                raise BrowserSessionExpiredError("Saved Moodle browser session has expired; run the interactive login utility again")
+            modules = await page.locator('li.activity, [data-for="section"] li').evaluate_all("""items => items.map((item, index) => { const a=item.querySelector('a[href]'); return {id:index+1, name:(a?.innerText||'').trim(), url:a?.href||'', type:item.className||'activity'} }).filter(x=>x.name && x.url)""")
+            return {"course_id": course_id, "sections": [{"number": 1, "name": "", "modules": modules}]}
 
 
 

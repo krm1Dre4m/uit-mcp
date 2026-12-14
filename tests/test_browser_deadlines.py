@@ -94,6 +94,21 @@ async def test_browser_mode_exposes_only_deadlines_without_rest_token(tmp_path: 
     assert result.structuredContent["result"][0]["submission_status"] == "unknown"
 
 
+@pytest.mark.asyncio
+async def test_real_browser_registry_has_public_signatures(tmp_path: Path) -> None:
+    server = build_mcp_server(
+        settings=Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        browser_deadlines=BrowserDeadlineService(Settings(
+            base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path,
+        )),
+    )
+    async with create_connected_server_and_client_session(server) as session:
+        await session.initialize()
+        tools = {tool.name: tool for tool in (await session.list_tools()).tools}
+    assert {"get_deadlines", "list_courses", "search_courses", "get_auth_status"} <= tools.keys()
+    assert "_operation" not in str(tools)
+
+
 
 
 

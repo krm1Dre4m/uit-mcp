@@ -26,7 +26,7 @@ class MockMoodle:
 async def test_mcp_sdk_in_memory_transport_lists_only_specific_read_tools(tmp_path: Path) -> None:
     moodle = MockMoodle()
     server = build_mcp_server(
-        settings=Settings(base_url="https://courses.example.test", storage_root=tmp_path / "storage"),
+        settings=Settings(base_url="https://courses.example.test", backend_mode="rest", storage_root=tmp_path / "storage"),
         moodle=moodle,  # type: ignore[arg-type]
         auth=TokenAuthProvider("synthetic-test-token"),
     )
@@ -53,7 +53,7 @@ async def test_mcp_tool_rejects_non_enrolled_course_cleanly(tmp_path: Path) -> N
             return []
 
     server = build_mcp_server(
-        settings=Settings(base_url="https://courses.example.test", storage_root=tmp_path / "storage"),
+        settings=Settings(base_url="https://courses.example.test", backend_mode="rest", storage_root=tmp_path / "storage"),
         moodle=EmptyMoodle(),  # type: ignore[arg-type]
         auth=TokenAuthProvider("synthetic-test-token"),
     )

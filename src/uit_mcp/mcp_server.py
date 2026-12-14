@@ -1,4 +1,4 @@
-"""Read-only MCP server composition for UIT Courses."""
+﻿"""Read-only MCP server composition for UIT Courses."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from .course_discovery import CourseDiscoveryService
 from .document_downloader import MoodleDocumentDownloader
 from .document_service import DocumentService
 from .document_storage import DocumentStorage
-from .errors import MissingConfigurationError
+from .errors import MissingConfigurationError, SubmissionDisabledError
 from .moodle_client import MoodleRestClient
 
 READ_ONLY_ANNOTATIONS = ToolAnnotations(
@@ -101,6 +101,33 @@ def build_mcp_server(
         )
         async def get_deadlines(date_range: BrowserDateRange = "7_days") -> list[dict[str, Any]]:
             return _jsonable(await browser_deadlines.deadlines(date_range))
+
+        if isinstance(browser_deadlines, BrowserDeadlineService):
+            @server.tool(name="list_courses", description="List courses visible in the authenticated Moodle browser session.", annotations=READ_ONLY_ANNOTATIONS)
+            async def list_courses() -> list[dict[str, Any]]:
+                return _jsonable(await browser_deadlines.courses())
+            @server.tool(name="search_courses", description="Search courses visible in the authenticated Moodle browser session.", annotations=READ_ONLY_ANNOTATIONS)
+            async def search_courses(query: str) -> list[dict[str, Any]]:
+                needle = query.casefold().strip()
+                return _jsonable([course for course in await browser_deadlines.courses() if needle in course.full_name.casefold()])
+            @server.tool(name="get_course_contents", description="Get visible activities from a rendered Moodle course page.", annotations=READ_ONLY_ANNOTATIONS)
+            async def get_course_contents(course_id: int) -> dict[str, Any]:
+                return _jsonable(await browser_deadlines.course_contents(course_id))
+            @server.tool(name="get_auth_status", description="Report browser authentication state.", annotations=READ_ONLY_ANNOTATIONS)
+            async def get_auth_status() -> dict[str, Any]: return {"backend": "browser", "authenticated": bool(browser_deadlines.settings.auth_state_path.exists()), "reauthenticate_with": "uit-mcp-login"}
+            @server.tool(name="get_capabilities", description="Report backend capability matrix.", annotations=READ_ONLY_ANNOTATIONS)
+            async def get_capabilities() -> dict[str, Any]: return {"backend": "browser", "read_only": True, "submission_enabled": False, "deadline_filters": ["7_days", "30_days", "3_months", "6_months"]}
+            @server.tool(name="get_server_status", description="Report server health and backend mode.", annotations=READ_ONLY_ANNOTATIONS)
+            async def get_server_status() -> dict[str, Any]: return {"status": "ok", "backend": "browser", "headless": browser_deadlines.settings.headless}
+            @server.tool(name="prepare_submission", description="Controlled assignment submission is disabled by configuration.", annotations=READ_ONLY_ANNOTATIONS)
+            async def prepare_submission() -> dict[str, Any]:
+                raise SubmissionDisabledError("Assignment submission is disabled; no write operation is exposed")
+            @server.tool(name="submit_assignment", description="Controlled assignment submission is disabled by configuration.", annotations=READ_ONLY_ANNOTATIONS)
+            async def submit_assignment() -> dict[str, Any]:
+                raise SubmissionDisabledError("Assignment submission is disabled; no write operation is exposed")
+            @server.tool(name="verify_submission", description="Controlled assignment submission is disabled by configuration.", annotations=READ_ONLY_ANNOTATIONS)
+            async def verify_submission() -> dict[str, Any]:
+                raise SubmissionDisabledError("Assignment submission is disabled; no write operation is exposed")
 
         return server
 

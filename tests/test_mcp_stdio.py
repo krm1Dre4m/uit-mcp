@@ -20,7 +20,7 @@ async def test_real_mcp_stdio_subprocess_protocol_and_synthetic_tools() -> None:
         command=sys.executable,
         args=["-m", "tests.mcp_stdio_fixture"],
         cwd=ROOT,
-        env={**os.environ, "UIT_MOODLE_WS_TOKEN": "", "PYTHONPATH": str(ROOT / "src") + os.pathsep + str(ROOT)},
+            env={**os.environ, "UIT_MCP_BACKEND": "rest", "UIT_MOODLE_WS_TOKEN": "", "PYTHONPATH": str(ROOT / "src") + os.pathsep + str(ROOT)},
     )
     async with stdio_client(params, errlog=diagnostics) as (read_stream, write_stream):
         async with ClientSession(read_stream, write_stream) as session:
@@ -53,7 +53,8 @@ async def test_real_mcp_stdio_subprocess_protocol_and_synthetic_tools() -> None:
 async def test_server_entrypoint_reports_missing_auth_without_stdout_protocol_noise() -> None:
     import asyncio
 
-    env = {key: value for key, value in os.environ.items() if key != "UIT_MOODLE_WS_TOKEN"}
+    env = {key: value for key, value in os.environ.items() if key not in {"UIT_MOODLE_WS_TOKEN", "UIT_MCP_BACKEND"}}
+    env["UIT_MCP_BACKEND"] = "rest"
     process = await asyncio.create_subprocess_exec(
         "uv", "run", "--no-sync", "uit-mcp-server",
         cwd=ROOT, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -71,7 +72,7 @@ async def test_documented_server_entrypoint_handshake_and_tool_discovery() -> No
         command=str(Path(os.environ["LOCALAPPDATA"]) / "Microsoft" / "WinGet" / "Links" / "uv.exe"),
         args=["run", "--no-sync", "uit-mcp-server"],
         cwd=ROOT,
-        env={**os.environ, "UIT_MOODLE_WS_TOKEN": "synthetic-not-used"},
+        env={**os.environ, "UIT_MCP_BACKEND": "rest", "UIT_MOODLE_WS_TOKEN": "synthetic-not-used"},
     )
     async with stdio_client(params, errlog=diagnostics) as (read_stream, write_stream):
         async with ClientSession(read_stream, write_stream) as session:

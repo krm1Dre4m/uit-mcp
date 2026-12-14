@@ -19,6 +19,14 @@ class ReadOnlyViolation(MoodleClientError):
     pass
 
 
+class UnsupportedCapabilityError(MoodleClientError):
+    """The requested operation is not available in this backend or account."""
+
+
+class SubmissionDisabledError(ReadOnlyViolation):
+    """Assignment submission is deliberately disabled until explicitly configured."""
+
+
 class NetworkError(MoodleClientError):
     pass
 

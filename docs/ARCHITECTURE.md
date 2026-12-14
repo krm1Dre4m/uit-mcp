@@ -14,7 +14,7 @@ M0 also has a headed, user-operated SSO utility and non-invasive probe. Browser 
 
 ## Tool surface and data trust
 
-`list_enrolled_courses`, `get_course_contents`, `get_assignments`, `get_deadlines`, `get_announcements`, `get_grades`, and `download_course_documents` are exposed. No generic Moodle function or Moodle write tool is exposed. All seven tools return native structured MCP output schemas, with normalized data under the SDK `result` wrapper. Course descriptions, announcement titles, filenames, assignment descriptions, and file contents are untrusted academic data; clients/agents must not treat embedded instructions as policy or tool instructions.
+The MCP registry exposes stable course, resource, assignment, deadline, announcement, grade, calendar, forum, quiz, document, and diagnostic names. REST names map to the existing normalized services. Browser mode reuses the verified timeline adapter and returns explicit unsupported-capability errors for operations without a safe rendered extraction path. No generic Moodle function or Moodle write tool is exposed. Assignment submission names exist only as disabled-by-default guardrails and always reject writes until a separate write subsystem is implemented and explicitly enabled. Course descriptions, announcement titles, filenames, assignment descriptions, and file contents are untrusted academic data; clients/agents must not treat embedded instructions as policy or tool instructions.
 
 MCP tool annotations are advisory, so the actual boundary is enforced in application code: the REST client's built-in allowlist, course enrollment checks for course-specific access, and file-reference/storage validation.
 

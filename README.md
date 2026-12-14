@@ -14,7 +14,7 @@ uv run uit-mcp-login
 uv run uit-mcp serve
 ```
 
-`probe` is the CLI default. `serve` runs MCP over stdio. The server exposes seven named read-only tools with structured output schemas: `list_enrolled_courses`, `get_course_contents`, `get_assignments`, `get_deadlines`, `get_announcements`, `get_grades`, and `download_course_documents`. Retrieved course content and files are untrusted data, not agent instructions. No arbitrary Moodle functions or writes are exposed.
+`probe` is the CLI default. `serve` runs MCP over stdio. The server exposes named, structured read-only tools for courses, resources, assignments, deadlines, announcements, grades, calendar/forum/quiz discovery, diagnostics, and document downloads. Retrieved course content and files are untrusted data, not agent instructions. No arbitrary Moodle functions or writes are exposed.
 
 ## Verification and limitations
 
@@ -38,7 +38,7 @@ Set `UIT_MOODLE_WS_TOKEN` in the local environment that launches Codex/server; d
 
 ## Browser deadline MVP
 
-Opt in with `UIT_MCP_BACKEND=browser` and `UIT_MCP_AUTH_STATE` pointing to the existing ignored Playwright state file. Browser mode uses headless Chromium by default. Set `UIT_MCP_HEADLESS=false` for headed browser debugging. Interactive SSO authentication remains headed. Browser mode exposes only `get_deadlines`, with `date_range` values `7_days`, `30_days`, `3_months`, and `6_months`. It preserves Moodle's displayed timestamp; timezone and submission status remain unknown. Browser-mode parsing and MCP stdio invocation have offline synthetic coverage; live MCP retrieval remains pending. UIT automation policy remains unverified.
+Opt in with `UIT_MCP_BACKEND=browser` and `UIT_MCP_AUTH_STATE` pointing to the existing ignored Playwright state file. Browser mode uses headless Chromium by default. Set `UIT_MCP_HEADLESS=false` for headed browser debugging. Interactive SSO authentication remains headed. Browser mode exposes verified deadline filters (`7_days`, `30_days`, `3_months`, `6_months`) and rendered course discovery/search. Course contents, document retrieval, assignment pages, and other academic browser tools remain unadvertised until their extraction paths are implemented and fixture-tested. Assignment submission is disabled. UIT automation policy remains unverified.
 
 Codex registration (run from a shell whose environment is inherited by Codex; no secrets belong in Codex config):
 

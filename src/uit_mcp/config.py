@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
@@ -20,6 +21,7 @@ class Settings(BaseModel):
     storage_root: Path = Field(default=Path("storage"))
     timeout_seconds: float = Field(default=20.0, gt=0, le=120)
     headless: bool = True
+    submission_enabled: bool = False
 
     @field_validator("base_url")
     @classmethod
@@ -36,6 +38,15 @@ class Settings(BaseModel):
             raise ValueError("auth_state_path must name a file")
         return value
 
+    @staticmethod
+    def _user_data_root() -> Path:
+        override = os.getenv("UIT_MCP_DATA_DIR")
+        if override:
+            return Path(override)
+        if sys.platform == "win32":
+            return Path(os.getenv("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "uit-mcp"
+        return Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "uit-mcp"
+
     @classmethod
     def from_env(cls) -> "Settings":
         try:
@@ -45,10 +56,11 @@ class Settings(BaseModel):
         return cls(
             base_url=os.getenv("UIT_MCP_BASE_URL", "https://courses.uit.edu.vn"),
             backend_mode=os.getenv("UIT_MCP_BACKEND", "rest"),
-            auth_state_path=Path(os.getenv("UIT_MCP_AUTH_STATE", ".auth/uit-state.json")),
-            storage_root=Path(os.getenv("UIT_MCP_STORAGE_ROOT", "storage")),
+            auth_state_path=Path(os.getenv("UIT_MCP_AUTH_STATE", str(cls._user_data_root() / "auth-state.json"))),
+            storage_root=Path(os.getenv("UIT_MCP_STORAGE_ROOT", str(cls._user_data_root() / "storage"))),
             timeout_seconds=timeout,
             headless=os.getenv("UIT_MCP_HEADLESS", "true"),
+            submission_enabled=os.getenv("UIT_MCP_ENABLE_SUBMISSIONS", "false").casefold() == "true",
         )
 
     def ensure_auth_state_parent(self) -> Path:
