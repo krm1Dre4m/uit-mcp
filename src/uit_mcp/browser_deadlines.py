@@ -447,6 +447,21 @@ class BrowserDeadlineService:
             status = "submitted" if "submitted for grading" in lowered else "draft" if "draft" in lowered and "submission" in lowered else "not_submitted"
             return {"title": title, "instructions": text[:200_000], "attachments": attachments, "submission_status": status}
 
+    async def academic_page(self, path: str, *, course_id: int | None = None) -> dict[str, object]:
+        """Extract bounded rendered academic information from a same-origin page."""
+        if not path.startswith("/") or ".." in path:
+            raise BrowserExtractionError("academic page path is invalid")
+        query = f"?id={course_id}" if course_id is not None else ""
+        async with self._lock:
+            await self.start()
+            assert self._page is not None
+            await self._page.goto(f"{self.settings.base_url}{path}{query}", wait_until="domcontentloaded", timeout=int(self.settings.timeout_seconds * 1000))
+            if "/login/" in self._page.url:
+                raise BrowserSessionExpiredError("Saved Moodle browser session has expired; run the interactive login utility again")
+            text = " ".join((await self._page.locator("body").inner_text()).split())
+            links = await self._page.locator("a[href]").evaluate_all("links => links.map(a => ({name:(a.innerText||'').trim(), url:a.href})).filter(x => x.name && x.url).slice(0,200)")
+            return {"path": path, "course_id": course_id, "text": text[:200_000], "links": links}
+
 
 
 

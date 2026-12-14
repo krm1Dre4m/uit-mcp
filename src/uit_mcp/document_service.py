@@ -88,6 +88,14 @@ class DocumentService:
                     root = ET.fromstring(archive.read(name))
                     chunks.extend(item.text for item in root.iter() if item.text)
                 text = "\n".join(chunks)
+        elif suffix == ".pdf":
+            try:
+                from pypdf import PdfReader
+                text = "\n".join(page.extract_text() or "" for page in PdfReader(str(path)).pages)
+            except ImportError:
+                raise DocumentError("PDF text extraction requires the optional pypdf dependency") from None
+            except Exception:
+                raise DocumentError("PDF text extraction failed") from None
         else:
             raise DocumentError(f"text extraction is unsupported for {suffix or 'this file type'}")
         return {"path": relative_path, "mime_type": suffix, "text": text[:max_chars], "truncated": len(text) > max_chars}

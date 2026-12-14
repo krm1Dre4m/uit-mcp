@@ -133,6 +133,27 @@ def build_mcp_server(
             async def get_assignment_feedback(assignment_url: str) -> dict[str, Any]:
                 result = await browser_deadlines.assignment(assignment_url)
                 return {"feedback": result["instructions"]}
+            @server.tool(name="get_grades", description="Read the authenticated student's rendered grade page.", annotations=READ_ONLY_ANNOTATIONS)
+            async def get_grades(course_id: int | None = None) -> dict[str, Any]:
+                return _jsonable(await browser_deadlines.academic_page("/grade/report/user/index.php", course_id=course_id))
+            @server.tool(name="get_announcements", description="Read rendered course announcements.", annotations=READ_ONLY_ANNOTATIONS)
+            async def get_announcements(course_id: int | None = None) -> dict[str, Any]:
+                return _jsonable(await browser_deadlines.academic_page("/mod/forum/index.php", course_id=course_id))
+            @server.tool(name="get_calendar", description="Read rendered calendar events.", annotations=READ_ONLY_ANNOTATIONS)
+            async def get_calendar(course_id: int | None = None) -> dict[str, Any]:
+                return _jsonable(await browser_deadlines.academic_page("/calendar/view.php", course_id=course_id))
+            @server.tool(name="list_forums", description="Read rendered forum listings.", annotations=READ_ONLY_ANNOTATIONS)
+            async def list_forums(course_id: int | None = None) -> dict[str, Any]:
+                return _jsonable(await browser_deadlines.academic_page("/mod/forum/index.php", course_id=course_id))
+            @server.tool(name="get_forum_discussions", description="Read rendered forum discussions.", annotations=READ_ONLY_ANNOTATIONS)
+            async def get_forum_discussions(course_id: int | None = None) -> dict[str, Any]:
+                return _jsonable(await browser_deadlines.academic_page("/mod/forum/index.php", course_id=course_id))
+            @server.tool(name="list_quizzes", description="Read rendered quiz listings.", annotations=READ_ONLY_ANNOTATIONS)
+            async def list_quizzes(course_id: int) -> dict[str, Any]:
+                return _jsonable(await browser_deadlines.academic_page("/course/view.php", course_id=course_id))
+            @server.tool(name="get_quiz_info", description="Read rendered quiz information and attempt status.", annotations=READ_ONLY_ANNOTATIONS)
+            async def get_quiz_info(quiz_url: str) -> dict[str, Any]:
+                return _jsonable(await browser_deadlines.academic_page(quiz_url.split("/courses.uit.edu.vn", 1)[-1] if quiz_url.startswith("https://courses.uit.edu.vn") else quiz_url))
             @server.tool(name="get_auth_status", description="Report browser authentication state.", annotations=READ_ONLY_ANNOTATIONS)
             async def get_auth_status() -> dict[str, Any]: return {"backend": "browser", "authenticated": bool(browser_deadlines.settings.auth_state_path.exists()), "reauthenticate_with": "uit-mcp-login"}
             @server.tool(name="get_capabilities", description="Report backend capability matrix.", annotations=READ_ONLY_ANNOTATIONS)
