@@ -18,6 +18,7 @@ from playwright.async_api import Browser, BrowserContext, Page, Playwright, Time
 from .config import Settings
 from .course_models import Course, CourseModule, CourseSection, ResourceMetadata
 from .document_storage import DocumentStorage
+from .document_service import DocumentService
 from .errors import (
     AuthenticationError,
     MissingConfigurationError,
@@ -424,6 +425,27 @@ class BrowserDeadlineService:
             manifest.entries[resource.source_identity] = entry
             self.storage.save_manifest(manifest)
             return {"course_id": course_id, "filename": resource.filename, "local_path": str(destination), "size": size, "sha256": entry.downloaded_file_sha256}
+
+    def read_resource(self, relative_path: str) -> dict[str, object]:
+        return DocumentService(None, self.storage).read_stored(relative_path)  # type: ignore[arg-type]
+
+    async def assignment(self, assignment_url: str) -> dict[str, object]:
+        target = urlsplit(urljoin(self.settings.base_url + "/", assignment_url))
+        origin = urlsplit(self.settings.base_url)
+        if target.scheme != "https" or target.netloc != origin.netloc or "/mod/assign/" not in target.path:
+            raise BrowserExtractionError("assignment URL must remain on the configured Moodle origin")
+        async with self._lock:
+            await self.start()
+            assert self._page is not None
+            await self._page.goto(urlunsplit((target.scheme, target.netloc, target.path, target.query, "")), wait_until="domcontentloaded", timeout=int(self.settings.timeout_seconds * 1000))
+            if "/login/" in self._page.url:
+                raise BrowserSessionExpiredError("Saved Moodle browser session has expired; run the interactive login utility again")
+            title = " ".join((await self._page.locator("h1").first.inner_text()).split()) if await self._page.locator("h1").count() else ""
+            text = " ".join((await self._page.locator("body").inner_text()).split())
+            attachments = await self._page.locator('a[href*="/pluginfile.php/"]').evaluate_all("links => links.map(a => ({name:(a.innerText||'').trim(), url:a.href}))")
+            lowered = text.casefold()
+            status = "submitted" if "submitted for grading" in lowered else "draft" if "draft" in lowered and "submission" in lowered else "not_submitted"
+            return {"title": title, "instructions": text[:200_000], "attachments": attachments, "submission_status": status}
 
 
 

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import zipfile
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Literal
 
 from .course_models import Course, CourseModule, CourseSection, ResourceMetadata
@@ -60,6 +63,34 @@ class DocumentService:
         self.downloader = downloader
         self.storage = storage
         self.concurrency = concurrency
+
+    def read_stored(self, relative_path: str, *, max_chars: int = 200_000) -> dict[str, object]:
+        """Read bounded text from a previously stored document."""
+        if not isinstance(relative_path, str) or not relative_path or "\\" in relative_path:
+            raise DocumentError("stored resource path is invalid")
+        path = (self.storage.root / relative_path).resolve()
+        try:
+            path.relative_to(self.storage.root.resolve())
+        except ValueError:
+            raise DocumentError("stored resource path escaped storage root") from None
+        if not path.is_file():
+            raise DocumentError("stored resource was not found")
+        if path.stat().st_size > 50 * 1024 * 1024:
+            raise DocumentError("stored resource exceeds the reading size limit")
+        suffix = path.suffix.casefold()
+        if suffix in {".txt", ".md", ".csv", ".json", ".xml", ".html", ".log"}:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        elif suffix in {".docx", ".pptx"}:
+            with zipfile.ZipFile(path) as archive:
+                names = [name for name in archive.namelist() if name.endswith(".xml") and ("document" in name or "slide" in name)]
+                chunks: list[str] = []
+                for name in names:
+                    root = ET.fromstring(archive.read(name))
+                    chunks.extend(item.text for item in root.iter() if item.text)
+                text = "\n".join(chunks)
+        else:
+            raise DocumentError(f"text extraction is unsupported for {suffix or 'this file type'}")
+        return {"path": relative_path, "mime_type": suffix, "text": text[:max_chars], "truncated": len(text) > max_chars}
 
     async def download_resource(
         self,

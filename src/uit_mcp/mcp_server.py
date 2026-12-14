@@ -116,6 +116,23 @@ def build_mcp_server(
             @server.tool(name="download_resource", description="Download one same-origin Moodle resource through the authenticated browser.", annotations=READ_ONLY_ANNOTATIONS)
             async def download_resource(course_id: int, resource_url: str, filename: str) -> dict[str, Any]:
                 return _jsonable(await browser_deadlines.download_resource(course_id, resource_url, filename))
+            @server.tool(name="read_resource", description="Read bounded text from a stored Moodle resource.", annotations=READ_ONLY_ANNOTATIONS)
+            async def read_resource(relative_path: str) -> dict[str, Any]:
+                return _jsonable(browser_deadlines.read_resource(relative_path))
+            @server.tool(name="get_assignment", description="Read visible assignment requirements and status.", annotations=READ_ONLY_ANNOTATIONS)
+            async def get_assignment(assignment_url: str) -> dict[str, Any]:
+                return _jsonable(await browser_deadlines.assignment(assignment_url))
+            @server.tool(name="get_assignment_attachments", description="List visible assignment attachments.", annotations=READ_ONLY_ANNOTATIONS)
+            async def get_assignment_attachments(assignment_url: str) -> list[dict[str, Any]]:
+                return _jsonable((await browser_deadlines.assignment(assignment_url))["attachments"])
+            @server.tool(name="get_submission_status", description="Read the visibly reported assignment submission status.", annotations=READ_ONLY_ANNOTATIONS)
+            async def get_submission_status(assignment_url: str) -> dict[str, Any]:
+                result = await browser_deadlines.assignment(assignment_url)
+                return {"status": result["submission_status"]}
+            @server.tool(name="get_assignment_feedback", description="Read visible assignment feedback text.", annotations=READ_ONLY_ANNOTATIONS)
+            async def get_assignment_feedback(assignment_url: str) -> dict[str, Any]:
+                result = await browser_deadlines.assignment(assignment_url)
+                return {"feedback": result["instructions"]}
             @server.tool(name="get_auth_status", description="Report browser authentication state.", annotations=READ_ONLY_ANNOTATIONS)
             async def get_auth_status() -> dict[str, Any]: return {"backend": "browser", "authenticated": bool(browser_deadlines.settings.auth_state_path.exists()), "reauthenticate_with": "uit-mcp-login"}
             @server.tool(name="get_capabilities", description="Report backend capability matrix.", annotations=READ_ONLY_ANNOTATIONS)

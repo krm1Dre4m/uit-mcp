@@ -7,6 +7,7 @@ import pytest
 from uit_mcp.browser_deadlines import BrowserDeadlineService, BrowserExtractionError, BrowserSessionExpiredError, BrowserRenderingError
 from uit_mcp.config import Settings
 from uit_mcp.document_storage import DocumentStorage
+from uit_mcp.document_service import DocumentService
 
 
 class _Download:
@@ -88,3 +89,14 @@ async def test_browser_download_handles_expired_session_and_size_limit(tmp_path:
     service = BrowserDeadlineService(Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path), page=page)
     with pytest.raises(BrowserSessionExpiredError):
         await service.download_resource(7, "/pluginfile.php/7/a.pdf", "a.pdf")
+
+
+def test_stored_document_reading_is_bounded_and_confined(tmp_path: Path) -> None:
+    storage = DocumentStorage(tmp_path)
+    path = storage.root / "courses" / "notes.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("hello\nworld", encoding="utf-8")
+    reader = DocumentService(None, storage)  # type: ignore[arg-type]
+    assert reader.read_stored("courses/notes.txt")["text"] == "hello\nworld"
+    with pytest.raises(Exception):
+        reader.read_stored("../notes.txt")
