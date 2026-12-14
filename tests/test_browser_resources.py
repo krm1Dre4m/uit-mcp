@@ -20,7 +20,11 @@ class _Download:
 class _DownloadEvent:
     def __init__(self, page: "_Page", data: bytes) -> None:
         self.page = page
-        self.value = _Download(data)
+        self.data = data
+        self.value = self._download()
+
+    async def _download(self) -> _Download:
+        return _Download(self.data)
 
     async def __aenter__(self) -> "_DownloadEvent":
         return self
