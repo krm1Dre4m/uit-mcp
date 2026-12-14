@@ -113,6 +113,9 @@ def build_mcp_server(
             @server.tool(name="get_course_contents", description="Get visible activities from a rendered Moodle course page.", annotations=READ_ONLY_ANNOTATIONS)
             async def get_course_contents(course_id: int) -> dict[str, Any]:
                 return _jsonable(await browser_deadlines.course_contents(course_id))
+            @server.tool(name="download_resource", description="Download one same-origin Moodle resource through the authenticated browser.", annotations=READ_ONLY_ANNOTATIONS)
+            async def download_resource(course_id: int, resource_url: str, filename: str) -> dict[str, Any]:
+                return _jsonable(await browser_deadlines.download_resource(course_id, resource_url, filename))
             @server.tool(name="get_auth_status", description="Report browser authentication state.", annotations=READ_ONLY_ANNOTATIONS)
             async def get_auth_status() -> dict[str, Any]: return {"backend": "browser", "authenticated": bool(browser_deadlines.settings.auth_state_path.exists()), "reauthenticate_with": "uit-mcp-login"}
             @server.tool(name="get_capabilities", description="Report backend capability matrix.", annotations=READ_ONLY_ANNOTATIONS)

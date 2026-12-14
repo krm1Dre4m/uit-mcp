@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 import sys
 import time
@@ -15,7 +16,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from playwright.async_api import Browser, BrowserContext, Page, Playwright, TimeoutError as PlaywrightTimeoutError, async_playwright
 
 from .config import Settings
-from .course_models import Course
+from .course_models import Course, CourseModule, CourseSection, ResourceMetadata
+from .document_storage import DocumentStorage
 from .errors import (
     AuthenticationError,
     MissingConfigurationError,
@@ -213,13 +215,14 @@ def parse_timeline_html(html: str, *, base_url: str) -> list[BrowserDeadline]:
 class BrowserDeadlineService:
     """Read assignment deadlines from Moodle's rendered dashboard timeline."""
 
-    def __init__(self, settings: Settings, *, page: Page | None = None) -> None:
+    def __init__(self, settings: Settings, *, page: Page | None = None, storage: DocumentStorage | None = None) -> None:
         self.settings = settings
         self._page = page
         self._playwright: Playwright | None = None
         self._browser: Browser | None = None
         self._context: BrowserContext | None = None
         self._lock = asyncio.Lock()
+        self.storage = storage or DocumentStorage(settings.storage_root)
 
     async def start(self) -> None:
         if self._page is not None:
@@ -381,6 +384,46 @@ class BrowserDeadlineService:
                 raise BrowserSessionExpiredError("Saved Moodle browser session has expired; run the interactive login utility again")
             modules = await page.locator('li.activity, [data-for="section"] li').evaluate_all("""items => items.map((item, index) => { const a=item.querySelector('a[href]'); return {id:index+1, name:(a?.innerText||'').trim(), url:a?.href||'', type:item.className||'activity'} }).filter(x=>x.name && x.url)""")
             return {"course_id": course_id, "sections": [{"number": 1, "name": "", "modules": modules}]}
+
+    async def download_resource(self, course_id: int, resource_url: str, filename: str) -> dict[str, object]:
+        """Download one same-origin Moodle activity through a browser event."""
+        if not isinstance(course_id, int) or course_id <= 0 or not isinstance(resource_url, str) or not isinstance(filename, str):
+            raise ValueError("course_id, resource_url, and filename are required")
+        target = urlsplit(urljoin(self.settings.base_url + "/", resource_url))
+        origin = urlsplit(self.settings.base_url)
+        if target.scheme != "https" or target.netloc != origin.netloc or not target.path:
+            raise BrowserExtractionError("resource download must remain on the configured Moodle origin")
+        async with self._lock:
+            await self.start()
+            assert self._page is not None
+            page = self._page
+            course = Course(id=course_id, full_name=f"course-{course_id}", short_name=f"course-{course_id}")
+            section = CourseSection(id=course_id, number=1, name="Browser resources")
+            module_id = int.from_bytes(hashlib.sha256(target.path.encode()).digest()[:4], "big") or 1
+            module = CourseModule(id=module_id, name=filename, module_type="resource", activity_type="resource")
+            resource = ResourceMetadata(filename=filename, resource_type="browser", source_module_id=module_id)
+            manifest = self.storage.load_manifest(course_id)
+            destination = self.storage.destination_for(course, section, module, resource, manifest)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            temporary = destination.with_name(f".{destination.name}.download")
+            async with page.expect_download(timeout=int(self.settings.timeout_seconds * 1000)) as event:
+                await page.goto(urlunsplit((target.scheme, target.netloc, target.path, target.query, "")), wait_until="domcontentloaded", timeout=int(self.settings.timeout_seconds * 1000))
+            download = await event.value
+            final = urlsplit(page.url)
+            if "/login/" in page.url:
+                raise BrowserSessionExpiredError("Saved Moodle browser session has expired; run the interactive login utility again")
+            if final.scheme != "https" or final.netloc != origin.netloc:
+                raise BrowserExtractionError("Moodle resource redirected away from the configured origin")
+            await download.save_as(temporary)
+            size = temporary.stat().st_size
+            if size > 50 * 1024 * 1024:
+                temporary.unlink(missing_ok=True)
+                raise BrowserRenderingError("download exceeded the browser file-size limit")
+            temporary.replace(destination)
+            entry = self.storage.entry_for(course, section, module, resource, destination, status="downloaded", sha256=self.storage.sha256(destination))
+            manifest.entries[resource.source_identity] = entry
+            self.storage.save_manifest(manifest)
+            return {"course_id": course_id, "filename": resource.filename, "local_path": str(destination), "size": size, "sha256": entry.downloaded_file_sha256}
 
 
 
