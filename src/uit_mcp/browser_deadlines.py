@@ -13,7 +13,7 @@ from typing import Literal
 from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field
-from playwright.async_api import Browser, BrowserContext, Page, Playwright, TimeoutError as PlaywrightTimeoutError, async_playwright
+from playwright.async_api import Browser, BrowserContext, Error as PlaywrightError, Page, Playwright, TimeoutError as PlaywrightTimeoutError, async_playwright
 
 from .config import Settings
 from .course_models import Course, CourseModule, CourseSection, ResourceMetadata
@@ -195,6 +195,24 @@ def _source_url(base_url: str, href: str) -> str:
     return urlunsplit((base.scheme, base.netloc, parts.path, f"id={assignment_ids[0]}", ""))
 
 
+def _forum_activity_url(base_url: str, hrefs: list[str]) -> str | None:
+    """Select the first same-origin forum activity link from a course page."""
+    origin = urlsplit(base_url)
+    for href in hrefs:
+        candidate = urlsplit(urljoin(base_url.rstrip("/") + "/", href))
+        forum_ids = parse_qs(candidate.query).get("id", [])
+        if (
+            candidate.scheme == "https"
+            and candidate.netloc == origin.netloc
+            and candidate.path == "/mod/forum/view.php"
+            and len(forum_ids) == 1
+            and forum_ids[0].isdigit()
+            and int(forum_ids[0]) > 0
+        ):
+            return urlunsplit((origin.scheme, origin.netloc, candidate.path, f"id={forum_ids[0]}", ""))
+    return None
+
+
 def parse_timeline_html(html: str, *, base_url: str) -> list[BrowserDeadline]:
     """Extract visible assignment-due cards from sanitized Moodle timeline HTML."""
     parser = _HTMLTree()
@@ -314,6 +332,11 @@ class BrowserDeadlineService:
 
     async def _select_all_courses_filter(self, page: Page) -> None:
         """Reset the course overview filter/search before collecting cards."""
+        filter_button = page.locator('[data-region="filter"] button').first
+        if await filter_button.count() and await filter_button.is_visible():
+            current = " ".join((await filter_button.inner_text()).split()).casefold()
+            if current == "all":
+                return
         search = page.locator('input[type="search"], input[placeholder*="Search"]')
         for index in range(await search.count()):
             field = search.nth(index)
@@ -329,10 +352,7 @@ class BrowserDeadlineService:
         )
         if await active.count():
             return
-        buttons = page.locator(
-            '[data-region="course-overview"] button, '
-            '[data-region="course-content"] button, button'
-        )
+        buttons = page.locator('[data-region="filter"] button, [data-region="course-overview"] button, button')
         opened = False
         for index in range(await buttons.count()):
             button = buttons.nth(index)
@@ -361,6 +381,11 @@ class BrowserDeadlineService:
                 await option.click()
                 await page.wait_for_timeout(50)
                 return
+        visible_all = page.get_by_text("All", exact=True)
+        for index in range(await visible_all.count()):
+            if await visible_all.nth(index).is_visible():
+                await visible_all.nth(index).click()
+                return
         raise BrowserRenderingError("Moodle course filter did not expose the All option")
 
     async def _wait_for_course_page(self, page: Page, timeout_ms: int) -> None:
@@ -368,8 +393,7 @@ class BrowserDeadlineService:
             await page.wait_for_function(
                 """() => {
                     const cards = document.querySelectorAll(
-                    'a[href*="/course/view.php?id="], [data-course-id] a[href], [data-course-id][href], '
-                    '[data-courseid] a[href], [data-courseid][href]'
+                        'a[href*="/course/view.php?id="], [data-region="course-content"]'
                     );
                     const text = (document.body?.innerText || '').toLowerCase();
                     return cards.length > 0 || /no courses|no enrolled courses|no courses found|nothing to display/.test(text);
@@ -401,11 +425,17 @@ class BrowserDeadlineService:
         """Drain Moodle's lazy "Show more" course pagination when present."""
         while True:
             more = page.locator(
-                '[data-action="showmore"], button:has-text("Show more"), a:has-text("Show more")'
+                '[data-action="more-courses"]'
             )
             visible_index = None
             for index in range(await more.count()):
-                if await more.nth(index).is_visible():
+                if await more.nth(index).evaluate(
+                    """element => {
+                        const style = getComputedStyle(element);
+                        const rect = element.getBoundingClientRect();
+                        return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
+                    }"""
+                ):
                     visible_index = index
                     break
             if visible_index is None:
@@ -419,22 +449,51 @@ class BrowserDeadlineService:
                 await page.wait_for_function(
                     """before => {
                         const cards = document.querySelectorAll(
-                            'a[href*="/course/view.php?id="], [data-course-id] a[href], [data-course-id][href], '
-                            '[data-courseid] a[href], [data-courseid][href]'
+                            'a[href*="/course/view.php?id="], [data-course-id] a[href], [data-course-id][href], [data-courseid] a[href], [data-courseid][href]'
                         );
                         const more = [...document.querySelectorAll(
-                            '[data-action="showmore"], button, a'
+                            '[data-action="more-courses"]'
                         )].find(element => /show more/i.test(element.innerText || '') &&
                             getComputedStyle(element).display !== 'none');
                         return cards.length > before || !more;
                     }""",
-                    before,
+                    arg=before,
                     timeout=timeout_ms,
                 )
             except PlaywrightTimeoutError:
                 raise BrowserRenderingError(
                     f"Moodle course pagination did not render additional cards (path={urlsplit(page.url).path})"
                 ) from None
+
+    async def _wait_timeline_stable_after_filter(self, page: Page, timeout_ms: int) -> None:
+        """Wait through Moodle's empty/intermediate card states after a filter click."""
+        started = time.perf_counter()
+        last_signature: str | None = None
+        stable_since: float | None = None
+        while time.perf_counter() - started < timeout_ms / 1000:
+            busy = await page.locator(
+                '[data-region="timeline"] [aria-busy="true"], '
+                '[data-region="timeline"] .loading, [data-region="timeline"] .spinner'
+            ).count()
+            text = " ".join((await page.locator('[data-region="timeline"]').inner_text()).casefold().split())
+            signature = await page.locator('[data-region="timeline"] [data-region="event-list-item"]').evaluate_all(
+                """cards => cards.filter(card => {
+                    const style = getComputedStyle(card);
+                    const rect = card.getBoundingClientRect();
+                    return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
+                }).map(card => card.outerHTML).join('\\n')"""
+            )
+            explicit_empty = any(message in text for message in ("no events", "no upcoming events", "nothing to display"))
+            elapsed = time.perf_counter() - started
+            if not busy and elapsed >= 0.5 and (signature or explicit_empty):
+                if signature == last_signature:
+                    if stable_since is not None and time.perf_counter() - stable_since >= 0.25:
+                        return
+                else:
+                    last_signature = signature
+                    stable_since = time.perf_counter()
+            await page.wait_for_timeout(100)
+        raise BrowserRenderingError("Moodle timeline did not stabilize after filter selection")
 
     async def deadlines(self, date_range: BrowserDateRange = "7_days") -> list[BrowserDeadline]:
         filter_label = _DATE_FILTERS.get(date_range)
@@ -497,34 +556,20 @@ class BrowserDeadlineService:
                 if not already_active:
                     await button.click()
                     stage = "filter selection"
-                    option = page.locator(f'[data-filter="{filter_value}"], [data-value="{filter_value}"]')
-                    if await option.count():
-                        await page.wait_for_function(
-                            """value => [...document.querySelectorAll(
-                                `[data-filter="${value}"], [data-value="${value}"]`
-                            )].some(element => {
-                                const style = getComputedStyle(element);
-                                return style.display !== 'none' && style.visibility !== 'hidden' &&
-                                    element.getBoundingClientRect().width > 0;
-                            })""",
-                            filter_value,
-                            timeout=timeout_ms,
-                        )
-                    visible_index = None
-                    for index in range(await option.count()):
-                        if await option.nth(index).is_visible():
-                            visible_index = index
-                            break
-                    if visible_index is None:
+                    option = page.locator(f'a[aria-label="{filter_label} filter option"]')
+                    if not await option.count():
                         option = page.get_by_text(filter_label, exact=True)
-                        await option.last.wait_for(state="visible", timeout=timeout_ms)
-                        for index in range(await option.count()):
-                            if await option.nth(index).is_visible():
-                                visible_index = index
-                                break
-                    if visible_index is None:
-                        raise BrowserRenderingError("Moodle timeline filter option was not visible")
-                    await option.nth(visible_index).click()
+                    await option.last.wait_for(state="visible", timeout=timeout_ms)
+                    await option.last.click()
+                    await page.wait_for_function(
+                        """label => {
+                            const button = document.querySelector('[data-region="timeline"] button[aria-label*="Filter timeline"]');
+                            return button && (button.innerText || '').toLowerCase().includes(label.toLowerCase());
+                        }""",
+                        arg=filter_label,
+                        timeout=timeout_ms,
+                    )
+                    await self._wait_timeline_stable_after_filter(page, timeout_ms)
                 # The date filter triggers an AJAX refresh.  A fixed sleep can
                 # sample the empty shell and turn a successful render into a timeout.
                 stage = "timeline rendering"
@@ -595,13 +640,14 @@ class BrowserDeadlineService:
             await self._load_all_course_cards(page, timeout_ms)
             result: list[Course] = []
             seen: set[int] = set()
-            pending = [page.url]
-            visited: set[str] = set()
-            while pending:
-                target = pending.pop(0)
-                if target in visited:
-                    continue
-                visited.add(target)
+            page_urls = [page.url]
+            for href in await page.locator(
+                'nav.pagination a[href], a[href*="/my/courses.php?page="]'
+            ).evaluate_all("links => links.map(link => link.href)"):
+                candidate = urlsplit(href)
+                if candidate.netloc == urlsplit(self.settings.base_url).netloc and candidate.path in course_paths:
+                    page_urls.append(href)
+            for target in dict.fromkeys(page_urls):
                 if target != page.url:
                     await page.goto(target, wait_until="domcontentloaded", timeout=timeout_ms)
                     current = urlsplit(page.url)
@@ -617,14 +663,6 @@ class BrowserDeadlineService:
                     if course is not None and course.id not in seen:
                         seen.add(course.id)
                         result.append(course)
-                pagination = await page.locator(
-                    'nav.pagination a[href], [data-region="paging-bar"] a[href], '
-                    'a[href*="/my/courses.php?page="]'
-                ).evaluate_all("links => links.map(link => link.href)")
-                for href in pagination:
-                    next_url = urlsplit(href)
-                    if next_url.netloc == urlsplit(self.settings.base_url).netloc and next_url.path in course_paths and href not in visited and href not in pending:
-                        pending.append(href)
             if not result:
                 body = " ".join((await page.locator("body").inner_text()).casefold().split())
                 if not any(message in body for message in ("no courses", "no enrolled courses", "no courses found", "nothing to display")):
@@ -671,7 +709,11 @@ class BrowserDeadlineService:
             destination.parent.mkdir(parents=True, exist_ok=True)
             temporary = destination.with_name(f".{destination.name}.download")
             async with page.expect_download(timeout=int(self.settings.timeout_seconds * 1000)) as event:
-                await page.goto(urlunsplit((target.scheme, target.netloc, target.path, target.query, "")), wait_until="domcontentloaded", timeout=int(self.settings.timeout_seconds * 1000))
+                try:
+                    await page.goto(urlunsplit((target.scheme, target.netloc, target.path, target.query, "")), wait_until="domcontentloaded", timeout=int(self.settings.timeout_seconds * 1000))
+                except PlaywrightError as error:
+                    if "Download is starting" not in str(error):
+                        raise
             download = await event.value
             final = urlsplit(page.url)
             if "/login/" in page.url:
@@ -718,7 +760,20 @@ class BrowserDeadlineService:
         async with self._lock:
             await self.start()
             assert self._page is not None
-            await self._page.goto(f"{self.settings.base_url}{path}{query}", wait_until="domcontentloaded", timeout=int(self.settings.timeout_seconds * 1000))
+            target = f"{self.settings.base_url}{path}{query}"
+            if path == "/mod/forum/index.php" and course_id is not None:
+                await self._page.goto(
+                    f"{self.settings.base_url}/course/view.php?id={course_id}",
+                    wait_until="domcontentloaded",
+                    timeout=int(self.settings.timeout_seconds * 1000),
+                )
+                forum_url = _forum_activity_url(
+                    self.settings.base_url,
+                    await self._page.locator('a[href*="/mod/forum/view.php?id="]').evaluate_all("links => links.map(a => a.href)"),
+                )
+                if forum_url is not None:
+                    target = forum_url
+            await self._page.goto(target, wait_until="domcontentloaded", timeout=int(self.settings.timeout_seconds * 1000))
             if "/login/" in self._page.url:
                 raise BrowserSessionExpiredError("Saved Moodle browser session has expired; run the interactive login utility again")
             text = " ".join((await self._page.locator("body").inner_text()).split())

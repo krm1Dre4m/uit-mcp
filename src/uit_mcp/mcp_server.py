@@ -51,7 +51,7 @@ def build_mcp_server(
     documents: DocumentService | None = None,
     browser_deadlines: BrowserDeadlineService | None = None,
 ) -> FastMCP:
-    """Compose REST mode or the deadline-only browser mode."""
+    """Compose the REST or browser-backed read-only MCP mode."""
     settings = settings or Settings.from_env()
     owned: list[Any] = []
     if settings.backend_mode == "browser":
@@ -154,8 +154,13 @@ def build_mcp_server(
             @server.tool(name="get_quiz_info", description="Read rendered quiz information and attempt status.", annotations=READ_ONLY_ANNOTATIONS)
             async def get_quiz_info(quiz_url: str) -> dict[str, Any]:
                 return _jsonable(await browser_deadlines.academic_page(quiz_url.split("/courses.uit.edu.vn", 1)[-1] if quiz_url.startswith("https://courses.uit.edu.vn") else quiz_url))
-            @server.tool(name="get_auth_status", description="Report browser authentication state.", annotations=READ_ONLY_ANNOTATIONS)
-            async def get_auth_status() -> dict[str, Any]: return {"backend": "browser", "authenticated": bool(browser_deadlines.settings.auth_state_path.exists()), "reauthenticate_with": "uit-mcp-login"}
+            @server.tool(name="get_auth_status", description="Verify browser authentication against the rendered Moodle dashboard.", annotations=READ_ONLY_ANNOTATIONS)
+            async def get_auth_status() -> dict[str, Any]:
+                return {
+                    "backend": "browser",
+                    "authenticated": await browser_deadlines.authentication_status(),
+                    "reauthenticate_with": "uit-mcp-login",
+                }
             @server.tool(name="get_capabilities", description="Report backend capability matrix.", annotations=READ_ONLY_ANNOTATIONS)
             async def get_capabilities() -> dict[str, Any]: return {"backend": "browser", "read_only": True, "submission_enabled": False, "deadline_filters": ["7_days", "30_days", "3_months", "6_months"]}
             @server.tool(name="get_server_status", description="Report server health and backend mode.", annotations=READ_ONLY_ANNOTATIONS)

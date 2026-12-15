@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from playwright.async_api import Error as PlaywrightError
 
 from uit_mcp.browser_deadlines import BrowserDeadlineService, BrowserExtractionError, BrowserSessionExpiredError, BrowserRenderingError
 from uit_mcp.config import Settings
@@ -47,6 +48,12 @@ class _Page:
         return _DownloadEvent(self, self.data)
 
 
+class _DownloadStartingPage(_Page):
+    async def goto(self, url: str, **_: object) -> None:
+        self.url = url
+        raise PlaywrightError("Download is starting")
+
+
 @pytest.mark.asyncio
 async def test_browser_download_uses_storage_manifest_and_sanitizes_name(tmp_path: Path) -> None:
     service = BrowserDeadlineService(
@@ -59,6 +66,17 @@ async def test_browser_download_uses_storage_manifest_and_sanitizes_name(tmp_pat
     assert path.is_file() and path.is_relative_to(tmp_path)
     assert ".." not in path.name and ":" not in path.name
     assert DocumentStorage(tmp_path).load_manifest(7).entries
+
+
+@pytest.mark.asyncio
+async def test_browser_download_accepts_playwright_download_navigation_error(tmp_path: Path) -> None:
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        page=_DownloadStartingPage(),
+        storage=DocumentStorage(tmp_path),
+    )
+    result = await service.download_resource(7, "/pluginfile.php/7/a.pdf", "a.pdf")
+    assert Path(result["local_path"]).is_file()
 
 
 @pytest.mark.asyncio

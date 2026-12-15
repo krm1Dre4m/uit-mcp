@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 
 import pytest
 
@@ -8,7 +9,9 @@ from uit_mcp.browser_deadlines import (
     BrowserDeadlineService,
     BrowserExtractionError,
     _course_from_row,
+    _forum_activity_url,
     _timeline_filter_active,
+    parse_timeline_html,
 )
 from uit_mcp.config import Settings
 
@@ -20,6 +23,10 @@ class _Locator:
         self._rows = rows or []
 
     def nth(self, _index: int) -> "_Locator":
+        return self
+
+    @property
+    def first(self) -> "_Locator":
         return self
 
     async def count(self) -> int:
@@ -86,6 +93,14 @@ def test_course_card_rows_accept_relative_links_and_reject_non_course_links() ->
     ) is None
 
 
+def test_forum_activity_url_uses_same_origin_course_link() -> None:
+    assert _forum_activity_url(
+        "https://courses.example.test",
+        ["https://courses.example.test/mod/forum/view.php?id=9325", "https://elsewhere.test/mod/forum/view.php?id=1"],
+    ) == "https://courses.example.test/mod/forum/view.php?id=9325"
+    assert _forum_activity_url("https://courses.example.test", ["/course/view.php?id=1073"]) is None
+
+
 def test_timeline_filter_selection_is_idempotent_for_active_value() -> None:
     assert _timeline_filter_active(
         button_text="Filter timeline by date",
@@ -105,12 +120,22 @@ def test_timeline_filter_selection_is_idempotent_for_active_value() -> None:
 
 @pytest.mark.asyncio
 async def test_courses_extract_rendered_course_rows(tmp_path: Path) -> None:
+    html = (Path(__file__).parent / "fixtures" / "uit_course_overview.html").read_text(encoding="utf-8")
+    rows = [{"href": href, "name": name} for href, name in re.findall(
+        r'<a href="([^"]+course/view\.php\?id=\d+)">([^<]+)</a>', html
+    )]
     service = BrowserDeadlineService(
         Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
-        page=_CoursesPage([{"href": "https://courses.example.test/course/view.php?id=115", "name": "CS 115"}]),  # type: ignore[arg-type]
+        page=_CoursesPage(rows),  # type: ignore[arg-type]
     )
     courses = await service.courses()
-    assert [(course.id, course.full_name) for course in courses] == [(115, "CS 115")]
+    assert [(course.id, course.full_name) for course in courses] == [(101, "Course A"), (202, "Course B")]
+
+
+def test_timeline_fixture_matches_observed_filter_contract() -> None:
+    fixture = (Path(__file__).parent / "fixtures" / "uit_timeline_controls.html").read_text(encoding="utf-8")
+    deadlines = parse_timeline_html(fixture, base_url="https://courses.example.test")
+    assert len(deadlines) == 1
 
 
 @pytest.mark.asyncio
