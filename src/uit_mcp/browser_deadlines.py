@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from playwright.async_api import Browser, BrowserContext, Error as PlaywrightError, Page, Playwright, TimeoutError as PlaywrightTimeoutError, async_playwright
 
 from .config import Settings
-from .course_models import Course, CourseModule, CourseSection, DownloadReference, ResourceMetadata
+from .course_models import ActivityType, Course, CourseModule, CourseSection, DownloadReference, ResourceMetadata, classify_activity
 from .document_storage import DocumentStorage
 from .document_service import DocumentService
 from .errors import (
@@ -827,16 +827,113 @@ class BrowserDeadlineService:
                 raise BrowserRenderingError("Moodle course page navigation failed") from None
             await self._require_authenticated_page(page)
             await self._remember_account(page)
-            raw_modules = await page.locator('li.activity, [data-for="section"] li').evaluate_all("""items => items.map((item, index) => { const a=item.querySelector('a[href]'); return {id:index+1, name:(a?.innerText||'').trim(), url:a?.href||'', type:item.className||'activity'} }).filter(x=>x.name && x.url)""")
-            modules = []
-            seen_urls: set[str] = set()
-            for module in raw_modules:
-                url = module["url"]
-                if url in seen_urls:
-                    continue
-                seen_urls.add(url)
-                modules.append(module)
-            return {"course_id": course_id, "sections": [{"number": 1, "name": "", "modules": modules}]}
+            raw_sections = await page.locator("li.section").evaluate_all(r"""items => items.map(section => {
+                const heading = section.querySelector('.sectionname, h3, h2');
+                const titleLink = heading ? heading.querySelector('a[href]') : null;
+                const activityItems = [...section.querySelectorAll('li.activity')];
+                const seen = new Set();
+                const activities = [];
+                for (const item of activityItems) {
+                    const idAttr = (item.getAttribute('data-id') || item.id || '').replace(/^module-/, '');
+                    const link = item.querySelector('.activity-item a[href], .activity-item[href], a[href]');
+                    const href = link ? (link.href || link.getAttribute('href') || '') : '';
+                    const nameAttr = (item.querySelector('.activity-item')?.getAttribute('data-activityname') || link?.getAttribute('data-activityname') || '').trim();
+                    const name = nameAttr || ((link?.innerText || '').trim());
+                    const classes = (item.className || '').split(/\\s+/);
+                    const modMatch = classes.map(c => /^modtype_(.+)$/.exec(c)).find(Boolean);
+                    let modType = modMatch ? modMatch[1] : '';
+                    if (!modType) {
+                        const pathMatch = /\/mod\/([^/]+)\//.exec(href);
+                        modType = pathMatch ? pathMatch[1] : '';
+                    }
+                    const urlKey = href.split('#')[0];
+                    if (seen.has(urlKey) || (!name && !href)) continue;
+                    seen.add(urlKey);
+                    activities.push({
+                        id: /^\d+$/.test(idAttr) ? Number(idAttr) : null,
+                        name: name.split('\n')[0].trim(),
+                        href: href,
+                        module_type: modType,
+                    });
+                }
+                return {
+                    id: section.getAttribute('data-id') || '',
+                    number: section.getAttribute('data-number') || '',
+                    name: (heading ? (titleLink ? titleLink.innerText : heading.innerText) : '').trim(),
+                    hash: section.getAttribute('data-sectionname') || '',
+                    link: titleLink ? titleLink.href : '',
+                    has_sectionname: !!section.querySelector('.sectionname'),
+                    hidden: /(^|\s)(hidden|d-none)(\s|$)/.test(section.className || ''),
+                    activity_count: activityItems.length,
+                    activities,
+                };
+            })""")
+            warnings: list[str] = []
+            sections: list[dict[str, object]] = []
+            seen_cmids: set[int] = set()
+            for index, raw in enumerate(raw_sections):
+                name = " ".join(str(raw.get("name", "")).split())
+                if not name:
+                    warnings.append(f"section {index} has no visible heading")
+                if raw.get("hidden"):
+                    warnings.append(f"section {index} is hidden in the rendered page")
+                number_raw = str(raw.get("number", "")).strip()
+                number = int(number_raw) if number_raw.isdigit() else index
+                section_id_raw = str(raw.get("id", "")).strip()
+                section_id = int(section_id_raw) if section_id_raw.isdigit() else number
+                activities: list[dict[str, object]] = []
+                section_seen: set[int] = set()
+                for activity in raw.get("activities", []):
+                    cmid = activity.get("id")
+                    module_type = str(activity.get("module_type", "") or "").strip().casefold()
+                    activity_name = " ".join(str(activity.get("name", "")).split())
+                    if not activity_name:
+                        warnings.append(f"activity in section {index} has no name")
+                        continue
+                    if isinstance(cmid, int) and not isinstance(cmid, bool):
+                        if cmid in section_seen:
+                            continue
+                        if cmid in seen_cmids:
+                            warnings.append(f"duplicate activity id {cmid} appeared in more than one section; kept first")
+                            continue
+                        section_seen.add(cmid)
+                        seen_cmids.add(cmid)
+                    else:
+                        warnings.append(f"activity '{activity_name}' has no stable Moodle id")
+                    raw_href = str(activity.get("href", "") or "").strip()
+                    url = ""
+                    if raw_href:
+                        try:
+                            candidate = urlsplit(urljoin(self.settings.base_url.rstrip("/") + "/", raw_href))
+                            origin = urlsplit(self.settings.base_url)
+                            if candidate.scheme == "https" and candidate.netloc == origin.netloc and not candidate.fragment:
+                                url = urlunsplit((candidate.scheme, candidate.netloc, candidate.path, candidate.query, ""))
+                            else:
+                                warnings.append(f"activity '{activity_name}' has a non-same-origin URL and was omitted")
+                        except ValueError:
+                            warnings.append(f"activity '{activity_name}' has an invalid URL")
+                    if not module_type:
+                        warnings.append(f"activity '{activity_name}' has an unknown module type")
+                    activity_type = classify_activity(module_type).value if module_type else ActivityType.OTHER.value
+                    activities.append({
+                        "id": cmid,
+                        "name": activity_name,
+                        "activity_type": activity_type,
+                        "module_type": module_type or "unknown",
+                        "url": url,
+                    })
+                sections.append({
+                    "id": section_id,
+                    "number": number,
+                    "name": name,
+                    "activity_count": len(activities),
+                    "activities": activities,
+                })
+            if not sections:
+                warnings.append("no course sections were extracted from the rendered page")
+            elif not seen_cmids:
+                warnings.append("no activities were extracted from the rendered page")
+            return {"course_id": course_id, "sections": sections, "warnings": warnings}
 
     @staticmethod
     def _reject_html(body: bytes) -> None:
@@ -1040,6 +1137,26 @@ class BrowserDeadlineService:
             storage = self._scoped_storage()
         return DocumentService(None, storage).read_stored(relative_path)  # type: ignore[arg-type]
 
+    async def _same_origin_path(
+        self, page: Page, href: str, allowed_paths: set[str], *, query_param: str = "id"
+    ) -> str:
+        candidate = urlsplit(urljoin(page.url, href))
+        origin = urlsplit(self.settings.base_url)
+        if (
+            candidate.scheme != "https"
+            or candidate.netloc != origin.netloc
+            or candidate.path not in allowed_paths
+            or candidate.fragment
+            or candidate.username
+            or candidate.password
+        ):
+            return ""
+        query = parse_qs(candidate.query)
+        ids = query.get(query_param, [])
+        if len(ids) == 1 and ids[0].isdigit() and int(ids[0]) > 0:
+            return urlunsplit((candidate.scheme, candidate.netloc, candidate.path, f"{query_param}={ids[0]}", ""))
+        return ""
+
     async def assignment(self, assignment_url: str) -> dict[str, object]:
         if not isinstance(assignment_url, str) or not assignment_url.strip() or assignment_url.startswith("//") or "\\" in assignment_url:
             raise BrowserExtractionError("assignment URL is invalid")
@@ -1050,21 +1167,95 @@ class BrowserDeadlineService:
         values = parse_qs(target.query, keep_blank_values=True).get("id", [])
         if len(values) != 1 or not values[0].isdigit() or int(values[0]) <= 0:
             raise BrowserExtractionError("assignment URL must identify one Moodle assignment")
-        clean_url = urlunsplit((target.scheme, target.netloc, target.path, f"id={values[0]}", ""))
+        assignment_id = int(values[0])
+        clean_url = urlunsplit((target.scheme, target.netloc, target.path, f"id={assignment_id}", ""))
         async with self._lock:
             await self.start()
             assert self._page is not None
+            page = self._page
             try:
-                await self._page.goto(clean_url, wait_until="domcontentloaded", timeout=int(self.settings.timeout_seconds * 1000))
+                await page.goto(clean_url, wait_until="domcontentloaded", timeout=int(self.settings.timeout_seconds * 1000))
             except PlaywrightTimeoutError:
                 raise BrowserRenderingError("Moodle assignment page navigation timed out") from None
             except PlaywrightError:
                 raise BrowserRenderingError("Moodle assignment page navigation failed") from None
-            snapshot = await self._page_snapshot(self._page)
-            lowered = str(snapshot["text"]).casefold()
-            status = "submitted" if "submitted for grading" in lowered else "draft" if "draft" in lowered and "submission" in lowered else "not_submitted"
-            attachments = [link for link in snapshot["links"] if "/pluginfile.php/" in str(link["url"])]
-            return {"title": snapshot["title"], "instructions": snapshot["text"], "attachments": attachments, "submission_status": status}
+            await self._require_authenticated_page(page)
+            await self._remember_account(page)
+            data = await page.evaluate(r"""() => {
+                const clean = value => (value || '').replace(/\\s+/g, ' ').trim();
+                const title = clean(document.querySelector('h1')?.innerText);
+                const dates = clean(document.querySelector('.activity-dates')?.innerText);
+                const intro = document.querySelector('#intro.activity-description, #intro, .activity-description');
+                const requirements = intro ? clean(intro.innerText) : '';
+                const attachmentLinks = intro ? [...intro.querySelectorAll('a[href]')].map(a => ({
+                    name: clean(a.innerText) || clean(a.getAttribute('title')),
+                    href: a.href || a.getAttribute('href') || '',
+                })) : [];
+                const statusRows = [...document.querySelectorAll('.submissionstatustable tr')].map(row => ({
+                    label: clean(row.querySelector('th, td')?.innerText),
+                    value: clean(row.children[1]?.innerText),
+                })).filter(row => row.label);
+                const commentLink = [...document.querySelectorAll('a[href*="view.php?id="]')]
+                    .map(a => a.href || '')
+                    .find(href => /\/mod\/assign\/view\.php\?id=/.test(href) && /comments?/i.test(href) || false) || '';
+                return {title, dates, requirements, attachmentLinks, statusRows, commentLink};
+            }""")
+            warnings: list[str] = []
+            attachments: list[dict[str, object]] = []
+            seen_urls: set[str] = set()
+            for link in data.get("attachmentLinks", []):
+                href = str(link.get("href", "") or "").strip()
+                if not href:
+                    continue
+                saved = await self._same_origin_path(page, href, {"/pluginfile.php", "/webservice/pluginfile.php"})
+                if not saved:
+                    # introattachments can be resource links; keep only validated downloadable resource URLs
+                    try:
+                        saved = _validated_download_url(self.settings.base_url, href)
+                    except BrowserExtractionError:
+                        warnings.append("an assignment attachment link was omitted because it was not a safe Moodle file route")
+                        continue
+                if saved in seen_urls:
+                    continue
+                seen_urls.add(saved)
+                attachments.append({
+                    "name": " ".join(str(link.get("name", "")).split()),
+                    "url": saved,
+                    "path": urlsplit(saved).path,
+                })
+            status_rows = {str(row.get("label", "")): str(row.get("value", "")) for row in data.get("statusRows", []) if str(row.get("label", "")).strip()}
+            status_map = {key.casefold(): value for key, value in status_rows.items()}
+            submission_text = status_map.get("submission status", "")
+            grading_text = status_map.get("grading status", "")
+            lowered = submission_text.casefold()
+            if "submitted for grading" in lowered or "submitted" in lowered:
+                submission_status = "submitted"
+            elif "draft" in lowered:
+                submission_status = "draft"
+            elif "not submitted" in lowered or "no submission" in lowered:
+                submission_status = "not_submitted"
+            else:
+                submission_status = "unknown"
+                if not submission_text:
+                    warnings.append("submission status row was not found")
+            submission_files: list[dict[str, object]] = []
+            for row in data.get("statusRows", []):
+                if str(row.get("label", "")).casefold() == "file submissions":
+                    submission_files.append({"name": row.get("value", "")})
+            if not data.get("dates"):
+                warnings.append("assignment dates were not found on the page")
+            return {
+                "assignment_id": assignment_id,
+                "url": clean_url,
+                "title": data.get("title", ""),
+                "requirements": data.get("requirements", ""),
+                "dates_display": data.get("dates", ""),
+                "attachments": attachments,
+                "submission_status": submission_status,
+                "status_display": {key: value for key, value in status_rows.items() if value},
+                "submission_files": submission_files,
+                "warnings": warnings,
+            }
 
     async def _goto_academic_page(self, page: Page, url: str) -> None:
         try:
@@ -1096,15 +1287,260 @@ class BrowserDeadlineService:
                 if forum_url is not None:
                     target = forum_url
             await self._goto_academic_page(page, target)
+            await self._require_authenticated_page(page)
+            await self._remember_account(page)
             snapshot = await self._page_snapshot(page)
             return {"path": path, "course_id": course_id, "text": snapshot["text"], "links": snapshot["links"]}
 
+    async def quizzes(self, course_id: int) -> dict[str, object]:
+        if not isinstance(course_id, int) or isinstance(course_id, bool) or course_id <= 0:
+            raise BrowserExtractionError("course identifier is invalid")
+        contents = await self.course_contents(course_id)
+        quizzes = [
+            activity
+            for section in contents["sections"]  # type: ignore[index]
+            for activity in section.get("activities", [])
+            if activity.get("activity_type") == "quiz"
+        ]
+        warnings = list(contents.get("warnings", []))  # type: ignore[arg-type]
+        return {"course_id": course_id, "quizzes": quizzes, "warnings": warnings}
+
+    async def quiz_info(self, quiz_url: str) -> dict[str, object]:
+        if not isinstance(quiz_url, str) or not quiz_url.strip() or quiz_url.startswith("//") or "\\" in quiz_url:
+            raise BrowserExtractionError("quiz URL is invalid")
+        target = urlsplit(urljoin(self.settings.base_url + "/", quiz_url.strip()))
+        origin = urlsplit(self.settings.base_url)
+        if target.scheme != "https" or target.netloc != origin.netloc or target.path != "/mod/quiz/view.php" or target.fragment:
+            raise BrowserExtractionError("quiz URL must remain on the configured Moodle origin")
+        values = parse_qs(target.query, keep_blank_values=True).get("id", [])
+        if len(values) != 1 or not values[0].isdigit() or int(values[0]) <= 0:
+            raise BrowserExtractionError("quiz URL must identify one Moodle quiz")
+        clean_url = urlunsplit((target.scheme, target.netloc, target.path, f"id={values[0]}", ""))
+        async with self._lock:
+            await self.start()
+            assert self._page is not None
+            page = self._page
+            await self._goto_academic_page(page, clean_url)
+            await self._require_authenticated_page(page)
+            await self._remember_account(page)
+            data = await page.evaluate(r"""() => {
+                const clean = value => (value || '').replace(/\\s+/g, ' ').trim();
+                const title = clean(document.querySelector('h1')?.innerText);
+                const dates = clean(document.querySelector('.activity-dates')?.innerText);
+                const info = {};
+                for (const p of document.querySelectorAll('.quizinfo p')) {
+                    const text = clean(p.innerText);
+                    const idx = text.indexOf(':');
+                    if (idx > 0) info[text.slice(0, idx).trim()] = text.slice(idx + 1).trim();
+                }
+                const summary = {};
+                for (const row of document.querySelectorAll('table.quizreviewsummary tr')) {
+                    const label = clean(row.children[0]?.innerText);
+                    const value = clean(row.children[1]?.innerText);
+                    if (label) summary[label] = value;
+                }
+                return {title, dates, info, summary};
+            }""")
+            warnings: list[str] = []
+            if not data.get("title"):
+                warnings.append("quiz title was not found")
+            if not data.get("dates"):
+                warnings.append("quiz dates were not found")
+            if not data.get("summary") and not data.get("info"):
+                warnings.append("quiz information rows were not found")
+            return {
+                "url": clean_url,
+                "title": data.get("title", ""),
+                "dates_display": data.get("dates", ""),
+                "info": data.get("info", {}),
+                "attempt": data.get("summary", {}),
+                "warnings": warnings,
+            }
+
+    async def grades(self, course_id: int | None = None) -> dict[str, object]:
+        if course_id is not None and (not isinstance(course_id, int) or isinstance(course_id, bool) or course_id <= 0):
+            raise BrowserExtractionError("course identifier is invalid")
+        query = f"?id={course_id}" if course_id is not None else ""
+        async with self._lock:
+            await self.start()
+            assert self._page is not None
+            page = self._page
+            await self._goto_academic_page(page, f"{self.settings.base_url}/grade/report/user/index.php{query}")
+            await self._require_authenticated_page(page)
+            await self._remember_account(page)
+            data = await page.evaluate(r"""() => {
+                const clean = value => (value || '').replace(/\\s+/g, ' ').trim();
+                const table = document.querySelector('table.generaltable');
+                if (!table) return {found: false, headers: [], items: []};
+                const headers = [...table.querySelectorAll('thead th')].map(th => clean(th.innerText));
+                const items = [...table.querySelectorAll('tbody tr')].map(row => {
+                    const cells = [...row.children].map(cell => clean(cell.innerText));
+                    if (cells.length < 3) return null;
+                    const name = cells[0];
+                    if (!name) return null;
+                    const classes = [...row.children].map(cell => cell.className || '');
+                    const item = {name, cells};
+                    const index = cls => classes.findIndex(value => value.includes(cls));
+                    const by = cls => { const i = index(cls); return i >= 0 ? cells[i] : ''; };
+                    item.calculated_weight = by('column-weight');
+                    item.grade = by('column-grade');
+                    item.range = by('column-range');
+                    item.percentage = by('column-percentage');
+                    item.feedback = by('column-feedback');
+                    item.contribution = by('column-contributiontocoursetotal');
+                    return item;
+                }).filter(Boolean);
+                return {found: true, headers, items};
+            }""")
+            warnings: list[str] = []
+            if not data.get("found"):
+                warnings.append("grade table was not found on the rendered page")
+            return {
+                "course_id": course_id,
+                "headers": data.get("headers", []),
+                "items": data.get("items", []),
+                "warnings": warnings,
+            }
+
+    async def calendar_events(self, course_id: int | None = None) -> dict[str, object]:
+        if course_id is not None and (not isinstance(course_id, int) or isinstance(course_id, bool) or course_id <= 0):
+            raise BrowserExtractionError("course identifier is invalid")
+        query = f"?id={course_id}" if course_id is not None else ""
+        async with self._lock:
+            await self.start()
+            assert self._page is not None
+            page = self._page
+            await self._goto_academic_page(page, f"{self.settings.base_url}/calendar/view.php?view=month{('&id=' + str(course_id)) if course_id is not None else ''}")
+            await self._require_authenticated_page(page)
+            await self._remember_account(page)
+            data = await page.evaluate(r"""() => {
+                const clean = value => (value || '').replace(/\\s+/g, ' ').trim();
+                const events = [];
+                for (const node of document.querySelectorAll('[data-region="event-item"]')) {
+                    const link = node.querySelector('a[href]');
+                    if (!link) continue;
+                    const dayCell = node.closest('td[data-day], [data-day]');
+                    const day = dayCell ? (dayCell.getAttribute('data-day') || '') : '';
+                    events.push({
+                        title: clean(node.querySelector('.eventname')?.innerText || link.innerText),
+                        href: link.href || link.getAttribute('href') || '',
+                        day: day,
+                        component: node.getAttribute('data-event-component') || '',
+                        event_type: node.getAttribute('data-event-eventtype') || node.getAttribute('data-eventtype-course') || '',
+                    });
+                }
+                return events;
+            }""")
+            events: list[dict[str, object]] = []
+            invalid_links = 0
+            for event in data:
+                href = str(event.get("href", "") or "")
+                if not href:
+                    invalid_links += 1
+                    continue
+                try:
+                    candidate = urlsplit(urljoin(self.settings.base_url.rstrip("/") + "/", href))
+                    origin = urlsplit(self.settings.base_url)
+                    if candidate.scheme != "https" or candidate.netloc != origin.netloc or candidate.fragment:
+                        invalid_links += 1
+                        continue
+                    url = urlunsplit((candidate.scheme, candidate.netloc, candidate.path, candidate.query, ""))
+                except ValueError:
+                    invalid_links += 1
+                    continue
+                events.append({
+                    "title": " ".join(str(event.get("title", "")).split()),
+                    "url": url,
+                    "day": event.get("day", ""),
+                    "component": event.get("component", ""),
+                    "event_type": event.get("event_type", ""),
+                })
+            warnings: list[str] = []
+            if invalid_links:
+                warnings.append(f"{invalid_links} calendar event link(s) were omitted as non-same-origin")
+            if not events:
+                warnings.append("no calendar events were extracted from the rendered page")
+            return {"course_id": course_id, "events": events, "warnings": warnings}
+
+    async def _forum_course_id(self, course_id: int) -> str:
+        async with self._lock:
+            await self.start()
+            assert self._page is not None
+            page = self._page
+            await self._goto_academic_page(page, f"{self.settings.base_url}/course/view.php?id={course_id}")
+            await self._require_authenticated_page(page)
+            forum_url = _forum_activity_url(
+                self.settings.base_url,
+                await page.locator('a[href*="/mod/forum/view.php?id="]').evaluate_all("links => links.map(a => a.href)"),
+            )
+            if forum_url is None:
+                return ""
+            return forum_url
+
     async def forum_discussions(self, course_id: int | None = None) -> dict[str, object]:
-        page = await self.academic_page("/mod/forum/index.php", course_id=course_id)
-        discussions = [link for link in page["links"] if "/mod/forum/discuss.php?" in link["url"]]
-        return {**page, "discussions": discussions}
+        if course_id is None:
+            raise BrowserExtractionError("forum retrieval requires a course identifier")
+        if not isinstance(course_id, int) or isinstance(course_id, bool) or course_id <= 0:
+            raise BrowserExtractionError("course identifier is invalid")
+        forum_url = await self._forum_course_id(course_id)
+        if not forum_url:
+            return {"course_id": course_id, "forum_url": "", "discussions": [], "warnings": ["no visible forum activity was found in the course"]}
+        async with self._lock:
+            await self.start()
+            assert self._page is not None
+            page = self._page
+            await self._goto_academic_page(page, forum_url)
+            await self._require_authenticated_page(page)
+            await self._remember_account(page)
+            data = await page.evaluate(r"""() => {
+                const clean = value => (value || '').replace(/\\s+/g, ' ').trim();
+                const rows = [...document.querySelectorAll('table.discussion-list tbody tr, .discussion-list tbody tr')];
+                return rows.map(row => {
+                    const link = row.querySelector('a[href*="discuss.php"]');
+                    const time = row.querySelector('time');
+                    const cells = [...row.children];
+                    const author = cells.find(cell => /author/.test(cell.className || ''));
+                    const lastPost = cells.find(cell => /lastpost|text-start/.test(cell.className || ''));
+                    return {
+                        title: clean(link?.innerText || ''),
+                        href: link ? (link.href || link.getAttribute('href') || '') : '',
+                        author_display: clean(author?.innerText || ''),
+                        last_post_display: clean(lastPost?.innerText || ''),
+                        posted_at: time ? (time.getAttribute('datetime') || clean(time.innerText)) : '',
+                        replies: clean(cells.length > 4 ? cells[4].innerText : ''),
+                    };
+                }).filter(item => item.title || item.href);
+            }""")
+            discussions: list[dict[str, object]] = []
+            valid_ids: set[str] = set()
+            warnings: list[str] = []
+            for item in data:
+                saved = await self._same_origin_path(page, str(item.get("href", "") or ""), {"/mod/forum/discuss.php"}, query_param="d")
+                if not saved:
+                    warnings.append("a forum discussion link was omitted because it was not a same-origin discussion URL")
+                    continue
+                discussion_id = parse_qs(urlsplit(saved).query).get("d", [""])[0]
+                if saved in valid_ids:
+                    continue
+                valid_ids.add(saved)
+                discussions.append({
+                    "discussion_id": int(discussion_id) if discussion_id.isdigit() else None,
+                    "title": item.get("title", ""),
+                    "url": saved,
+                    "author_display": item.get("author_display", ""),
+                    "posted_at": item.get("posted_at", ""),
+                    "last_post_display": item.get("last_post_display", ""),
+                    "replies": item.get("replies", ""),
+                })
+            if not discussions:
+                warnings.append("no forum discussions were extracted from the rendered forum page")
+            return {"course_id": course_id, "forum_url": forum_url, "discussions": discussions, "warnings": warnings}
 
     async def announcements(self, course_id: int | None = None) -> dict[str, object]:
-        page = await self.academic_page("/mod/forum/index.php", course_id=course_id)
-        announcements = [link for link in page["links"] if "/mod/forum/discuss.php?" in link["url"]]
-        return {**page, "announcements": announcements}
+        result = await self.forum_discussions(course_id)
+        return {
+            "course_id": result["course_id"],
+            "forum_url": result["forum_url"],
+            "announcements": result["discussions"],
+            "warnings": result["warnings"],
+        }

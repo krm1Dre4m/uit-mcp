@@ -107,7 +107,7 @@ async def test_course_contents_normalize_sections_modules_and_files() -> None:
     assert resource.activity_type == ActivityType.RESOURCE
     assert course.sections[1].modules[0].activity_type == ActivityType.PAGE
     assert course.sections[1].modules[1].activity_type == ActivityType.URL
-    assert course.sections[1].modules[2].activity_type == ActivityType.OTHER
+    assert course.sections[1].modules[2].activity_type == ActivityType.FORUM
     assert "token=" not in repr(course)
     assert "courses.example.invalid" not in repr(course)
 

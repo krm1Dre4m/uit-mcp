@@ -50,6 +50,8 @@ class ActivityType(StrEnum):
     ASSIGNMENT = "assignment"
     URL = "url"
     PAGE = "page"
+    FORUM = "forum"
+    QUIZ = "quiz"
     FILE_ACTIVITY = "file_activity"
     OTHER = "other"
 
@@ -215,6 +217,8 @@ def classify_activity(module_type: str) -> ActivityType:
         "assignment": ActivityType.ASSIGNMENT,
         "url": ActivityType.URL,
         "page": ActivityType.PAGE,
+        "forum": ActivityType.FORUM,
+        "quiz": ActivityType.QUIZ,
     }
     if normalized in known:
         return known[normalized]

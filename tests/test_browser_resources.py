@@ -56,17 +56,51 @@ class _DownloadStartingPage(_Page):
 
 
 class _ModuleLocator:
+    def __init__(self, rows: list[dict[str, object]]) -> None:
+        self._rows = rows
+        self._count = 1
+
+    @property
+    def first(self) -> "_ModuleLocator":
+        return self
+
+    async def count(self) -> int:
+        return self._count
+
     async def evaluate_all(self, _script: str) -> list[dict[str, object]]:
-        return [
-            {"id": 1, "name": "Linear Regression ", "url": "https://courses.example.test/mod/resource/view.php?id=24443", "type": "activity resource"},
-            {"id": 2, "name": "Linear Regression", "url": "https://courses.example.test/mod/resource/view.php?id=24443", "type": "activity"},
-            {"id": 3, "name": "Seminar slides", "url": "https://courses.example.test/mod/resource/view.php?id=24444", "type": "activity resource"},
-        ]
+        return self._rows
+
+    async def get_attribute(self, _name: str) -> str:
+        return ""
 
 
 class _CourseContentsPage(_Page):
-    def locator(self, _selector: str) -> _ModuleLocator:
-        return _ModuleLocator()
+    fields: dict[str, object] = {}
+
+    def locator(self, selector: str) -> _ModuleLocator:
+        if selector == "li.section":
+            return _ModuleLocator([{
+                "id": "7399",
+                "number": "0",
+                "name": "General",
+                "link": "https://courses.example.test/course/section.php?id=7399",
+                "has_sectionname": True,
+                "hidden": False,
+                "activity_count": 3,
+                "activities": [
+                    {"id": 24443, "name": "Linear Regression", "href": "https://courses.example.test/mod/resource/view.php?id=24443", "module_type": "resource"},
+                    {"id": 24443, "name": "Linear Regression", "href": "https://courses.example.test/mod/resource/view.php?id=24443", "module_type": "resource"},
+                    {"id": 24444, "name": "Seminar slides", "href": "https://courses.example.test/mod/resource/view.php?id=24444", "module_type": "resource"},
+                ],
+            }])
+        if selector == "body":
+            return _ModuleLocator([])
+        if "logout" in selector:
+            return _ModuleLocator([])
+        return _ModuleLocator([])
+
+    async def evaluate(self, _script: str) -> object:
+        return "111"
 
 
 @pytest.mark.asyncio
@@ -106,17 +140,62 @@ async def test_browser_download_identifier_reads_and_survives_service_restart(tm
 
 
 @pytest.mark.asyncio
-async def test_browser_course_contents_deduplicates_same_resource_url(tmp_path: Path) -> None:
+async def test_browser_course_contents_extracts_sections_and_deduplicated_activities(tmp_path: Path) -> None:
     service = BrowserDeadlineService(
         Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
         page=_CourseContentsPage(),
     )
     result = await service.course_contents(1073)
-    modules = result["sections"][0]["modules"]  # type: ignore[index]
-    assert [module["url"] for module in modules] == [
+    assert result["course_id"] == 1073
+    sections = result["sections"]
+    assert len(sections) == 1
+    assert sections[0]["id"] == 7399
+    assert sections[0]["number"] == 0
+    assert sections[0]["name"] == "General"
+    activities = sections[0]["activities"]
+    assert [activity["url"] for activity in activities] == [
         "https://courses.example.test/mod/resource/view.php?id=24443",
         "https://courses.example.test/mod/resource/view.php?id=24444",
     ]
+    assert [activity["id"] for activity in activities] == [24443, 24444]
+    assert all(activity["activity_type"] == "resource" for activity in activities)
+    assert result["warnings"] == []
+
+
+@pytest.mark.asyncio
+async def test_browser_assignment_extracts_structured_requirements_and_preserves_dates(tmp_path: Path) -> None:
+    class _AssignmentPage(_Page):
+        async def evaluate(self, _script: str) -> object:
+            return {
+                "title": "B?i t?p - Deadline: 10/11/2026",
+                "dates": "Opened: Monday, 26 October 2026, 12:00 AM Due: Tuesday, 10 November 2026, 11:59 PM",
+                "requirements": "Implement linear regression.",
+                "attachmentLinks": [
+                    {"name": "boston_housing.csv", "href": "https://courses.example.test/pluginfile.php/95940/mod_assign/introattachment/0/boston_housing.csv"},
+                    {"name": "External", "href": "https://elsewhere.example/file.pdf"},
+                ],
+                "statusRows": [
+                    {"label": "Submission status", "value": "Submitted for grading"},
+                    {"label": "Grading status", "value": "Not graded"},
+                    {"label": "File submissions", "value": "submission.ipynb"},
+                ],
+                "commentLink": "",
+            }
+
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        page=_AssignmentPage(),
+    )
+    result = await service.assignment("https://courses.example.test/mod/assign/view.php?id=24441")
+    assert result["assignment_id"] == 24441
+    assert result["title"] == "B?i t?p - Deadline: 10/11/2026"
+    assert "10 November 2026" in result["dates_display"]
+    assert result["requirements"] == "Implement linear regression."
+    assert [item["name"] for item in result["attachments"]] == ["boston_housing.csv"]
+    assert result["attachments"][0]["url"].endswith("/pluginfile.php/95940/mod_assign/introattachment/0/boston_housing.csv")
+    assert result["submission_status"] == "submitted"
+    assert result["status_display"]["Grading status"] == "Not graded"
+    assert result["submission_files"] == [{"name": "submission.ipynb"}]
 
 
 @pytest.mark.asyncio
