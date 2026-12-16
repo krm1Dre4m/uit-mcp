@@ -138,16 +138,16 @@ def build_mcp_server(
                 return _jsonable(await browser_deadlines.academic_page("/grade/report/user/index.php", course_id=course_id))
             @server.tool(name="get_announcements", description="Read rendered course announcements.", annotations=READ_ONLY_ANNOTATIONS)
             async def get_announcements(course_id: int | None = None) -> dict[str, Any]:
-                return _jsonable(await browser_deadlines.academic_page("/mod/forum/index.php", course_id=course_id))
+                return _jsonable(await browser_deadlines.announcements(course_id))
             @server.tool(name="get_calendar", description="Read rendered calendar events.", annotations=READ_ONLY_ANNOTATIONS)
             async def get_calendar(course_id: int | None = None) -> dict[str, Any]:
                 return _jsonable(await browser_deadlines.academic_page("/calendar/view.php", course_id=course_id))
             @server.tool(name="list_forums", description="Read rendered forum listings.", annotations=READ_ONLY_ANNOTATIONS)
             async def list_forums(course_id: int | None = None) -> dict[str, Any]:
-                return _jsonable(await browser_deadlines.academic_page("/mod/forum/index.php", course_id=course_id))
+                return _jsonable(await browser_deadlines.forum_discussions(course_id))
             @server.tool(name="get_forum_discussions", description="Read rendered forum discussions.", annotations=READ_ONLY_ANNOTATIONS)
             async def get_forum_discussions(course_id: int | None = None) -> dict[str, Any]:
-                return _jsonable(await browser_deadlines.academic_page("/mod/forum/index.php", course_id=course_id))
+                return _jsonable(await browser_deadlines.forum_discussions(course_id))
             @server.tool(name="list_quizzes", description="Read rendered quiz listings.", annotations=READ_ONLY_ANNOTATIONS)
             async def list_quizzes(course_id: int) -> dict[str, Any]:
                 return _jsonable(await browser_deadlines.academic_page("/course/view.php", course_id=course_id))

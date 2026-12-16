@@ -76,10 +76,32 @@ async def test_browser_download_uses_storage_manifest_and_sanitizes_name(tmp_pat
         storage=DocumentStorage(tmp_path),
     )
     result = await service.download_resource(7, "/pluginfile.php/7/a.pdf", "../Week 1: notes?.pdf")
-    path = Path(result["local_path"])
+    path = tmp_path / result["local_path"]
     assert path.is_file() and path.is_relative_to(tmp_path)
     assert ".." not in path.name and ":" not in path.name
     assert DocumentStorage(tmp_path).load_manifest(7).entries
+
+
+@pytest.mark.asyncio
+async def test_browser_download_identifier_reads_and_survives_service_restart(tmp_path: Path) -> None:
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        page=_Page(b"lecture notes: linear regression and regularization"),
+        storage=DocumentStorage(tmp_path),
+    )
+    result = await service.download_resource(7, "/pluginfile.php/7/lecture.txt", "lecture.txt")
+    identifier = result["local_path"]
+    assert identifier == "courses/course-7/Browser resources/lecture.txt/lecture.txt"
+    assert service.read_resource(identifier)["text"] == "lecture notes: linear regression and regularization"
+
+    restarted = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        page=_Page(),
+        storage=DocumentStorage(tmp_path),
+    )
+    assert restarted.read_resource(identifier)["text"] == "lecture notes: linear regression and regularization"
+    with pytest.raises(Exception):
+        restarted.read_resource(str(tmp_path / identifier))
 
 
 @pytest.mark.asyncio
@@ -104,7 +126,7 @@ async def test_browser_download_accepts_playwright_download_navigation_error(tmp
         storage=DocumentStorage(tmp_path),
     )
     result = await service.download_resource(7, "/pluginfile.php/7/a.pdf", "a.pdf")
-    assert Path(result["local_path"]).is_file()
+    assert (tmp_path / result["local_path"]).is_file()
 
 
 @pytest.mark.asyncio

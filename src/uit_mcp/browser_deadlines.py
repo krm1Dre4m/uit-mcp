@@ -737,7 +737,8 @@ class BrowserDeadlineService:
             entry = self.storage.entry_for(course, section, module, resource, destination, status="downloaded", sha256=self.storage.sha256(destination))
             manifest.entries[resource.source_identity] = entry
             self.storage.save_manifest(manifest)
-            return {"course_id": course_id, "filename": resource.filename, "local_path": str(destination), "size": size, "sha256": entry.downloaded_file_sha256}
+            relative_path = destination.relative_to(self.storage.root).as_posix()
+            return {"course_id": course_id, "filename": resource.filename, "local_path": relative_path, "size": size, "sha256": entry.downloaded_file_sha256}
 
     def read_resource(self, relative_path: str) -> dict[str, object]:
         return DocumentService(None, self.storage).read_stored(relative_path)  # type: ignore[arg-type]
@@ -787,6 +788,16 @@ class BrowserDeadlineService:
             text = " ".join((await self._page.locator("body").inner_text()).split())
             links = await self._page.locator("a[href]").evaluate_all("links => links.map(a => ({name:(a.innerText||'').trim(), url:a.href})).filter(x => x.name && x.url).slice(0,200)")
             return {"path": path, "course_id": course_id, "text": text[:200_000], "links": links}
+
+    async def forum_discussions(self, course_id: int | None = None) -> dict[str, object]:
+        page = await self.academic_page("/mod/forum/index.php", course_id=course_id)
+        discussions = [link for link in page["links"] if "/mod/forum/discuss.php?" in link["url"]]
+        return {**page, "discussions": discussions}
+
+    async def announcements(self, course_id: int | None = None) -> dict[str, object]:
+        page = await self.academic_page("/mod/forum/index.php", course_id=course_id)
+        announcements = [link for link in page["links"] if "/mod/forum/discuss.php?" in link["url"]]
+        return {**page, "announcements": announcements}
 
 
 
