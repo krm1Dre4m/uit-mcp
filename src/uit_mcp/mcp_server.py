@@ -160,6 +160,9 @@ def build_mcp_server(
             @server.tool(name="download_resource", description="Download one same-origin Moodle resource through the authenticated browser.", annotations=READ_ONLY_ANNOTATIONS)
             async def download_resource(course_id: int, resource_url: str, filename: str) -> dict[str, Any]:
                 return _jsonable(await browser_deadlines.download_resource(course_id, resource_url, filename))
+            @server.tool(name="list_stored_resources", description="List previously downloaded Moodle resources in this account's storage.", annotations=READ_ONLY_ANNOTATIONS)
+            async def list_stored_resources() -> list[dict[str, Any]]:
+                return _jsonable(await browser_deadlines.list_stored_resources())
             @server.tool(name="read_resource", description="Read bounded text from a stored Moodle resource.", annotations=READ_ONLY_ANNOTATIONS)
             async def read_resource(relative_path: str) -> dict[str, Any]:
                 return _jsonable(await browser_deadlines.read_resource(relative_path))

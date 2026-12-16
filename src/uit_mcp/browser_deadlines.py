@@ -442,18 +442,6 @@ class BrowserDeadlineService:
         if expected_path is not None and urlsplit(page.url).path != expected_path:
             raise BrowserRenderingError(f"Moodle navigation left the expected page ({urlsplit(page.url).path})")
 
-    async def _page_snapshot(self, page: Page) -> dict[str, object]:
-        await self._require_authenticated_page(page)
-        try:
-            title = " ".join((await page.locator("h1").first.inner_text()).split()) if await page.locator("h1").count() else ""
-            text = " ".join((await page.locator("body").inner_text()).split())
-            links = await page.locator("a[href]").evaluate_all(
-                "links => links.map(a => ({name:(a.innerText||'').trim(), url:a.href})).filter(x => x.name && x.url).slice(0,200)"
-            )
-        except Exception:
-            raise BrowserExtractionError("Moodle page rendering could not be read safely") from None
-        await self._remember_account(page)
-        return {"title": title, "text": text[:200_000], "links": links}
 
     async def authentication_status(self) -> bool:
         """Verify the saved state against Moodle's rendered dashboard."""
@@ -827,6 +815,11 @@ class BrowserDeadlineService:
                 raise BrowserRenderingError("Moodle course page navigation failed") from None
             await self._require_authenticated_page(page)
             await self._remember_account(page)
+            await self._wait_for_rendered(
+                page,
+                """() => document.querySelectorAll('li.section').length > 0 || /no sections|nothing to display/i.test(document.body?.innerText || '')""",
+                int(self.settings.timeout_seconds * 1000),
+            )
             raw_sections = await page.locator("li.section").evaluate_all(r"""items => items.map(section => {
                 const heading = section.querySelector('.sectionname, h3, h2');
                 const titleLink = heading ? heading.querySelector('a[href]') : null;
@@ -868,7 +861,10 @@ class BrowserDeadlineService:
                     activities,
                 };
             })""")
+            rendered_section_count = await page.locator("li.section").count()
             warnings: list[str] = []
+            if isinstance(raw_sections, list) and len(raw_sections) < rendered_section_count:
+                warnings.append(f"only {len(raw_sections)} of {rendered_section_count} rendered sections were extracted")
             sections: list[dict[str, object]] = []
             seen_cmids: set[int] = set()
             for index, raw in enumerate(raw_sections):
@@ -922,6 +918,11 @@ class BrowserDeadlineService:
                         "module_type": module_type or "unknown",
                         "url": url,
                     })
+                rendered_activity_count = raw.get("activity_count")
+                if isinstance(rendered_activity_count, int) and rendered_activity_count > len(activities):
+                    warnings.append(
+                        f"section {number} rendered {rendered_activity_count} activities but only {len(activities)} were extracted"
+                    )
                 sections.append({
                     "id": section_id,
                     "number": number,
@@ -1066,7 +1067,12 @@ class BrowserDeadlineService:
                 course = Course(id=course_id, full_name=f"course-{course_id}", short_name=f"course-{course_id}")
                 section = CourseSection(id=course_id, number=1, name="Browser resources")
                 source_url = target_url
-                module_id = int.from_bytes(hashlib.sha256(f"{target.path}?id={course_id}".encode()).digest()[:4], "big") or 1
+                query_ids = parse_qs(target.query).get("id", [])
+                module_id = (
+                    int(query_ids[0])
+                    if target.path == "/mod/resource/view.php" and len(query_ids) == 1 and query_ids[0].isdigit() and int(query_ids[0]) > 0
+                    else int.from_bytes(hashlib.sha256(f"{target.path}|course:{course_id}".encode()).digest()[:4], "big") or 1
+                )
                 module = CourseModule(id=module_id, name=filename, module_type="resource", activity_type="resource")
                 resource = ResourceMetadata(
                     filename=filename,
@@ -1122,6 +1128,17 @@ class BrowserDeadlineService:
         if self._storage_is_explicit:
             return self.storage
         return self.storage.with_account(self._account_scope())
+
+    async def list_stored_resources(self) -> list[dict[str, object]]:
+        """List documents already downloaded into this account's storage scope."""
+        if self._storage_is_explicit:
+            return self.storage.list_stored()
+        if self._account_id is None:
+            async with self._lock:
+                await self.start()
+                assert self._page is not None
+                await self._establish_account(self._page)
+        return self._scoped_storage().list_stored()
 
     async def read_resource(self, relative_path: str) -> dict[str, object]:
         if _is_private_relative_path(relative_path):
@@ -1182,7 +1199,7 @@ class BrowserDeadlineService:
             await self._require_authenticated_page(page)
             await self._remember_account(page)
             data = await page.evaluate(r"""() => {
-                const clean = value => (value || '').replace(/\\s+/g, ' ').trim();
+                const clean = value => (value || '').replace(/\s+/g, ' ').trim();
                 const title = clean(document.querySelector('h1')?.innerText);
                 const dates = clean(document.querySelector('.activity-dates')?.innerText);
                 const intro = document.querySelector('#intro.activity-description, #intro, .activity-description');
@@ -1228,12 +1245,12 @@ class BrowserDeadlineService:
             submission_text = status_map.get("submission status", "")
             grading_text = status_map.get("grading status", "")
             lowered = submission_text.casefold()
-            if "submitted for grading" in lowered or "submitted" in lowered:
-                submission_status = "submitted"
-            elif "draft" in lowered:
+            if "draft" in lowered:
                 submission_status = "draft"
             elif "not submitted" in lowered or "no submission" in lowered:
                 submission_status = "not_submitted"
+            elif "submitted" in lowered:
+                submission_status = "submitted"
             else:
                 submission_status = "unknown"
                 if not submission_text:
@@ -1257,6 +1274,15 @@ class BrowserDeadlineService:
                 "warnings": warnings,
             }
 
+    async def _wait_for_rendered(self, page: Page, condition: str, timeout_ms: int) -> None:
+        waiter = getattr(page, "wait_for_function", None)
+        if waiter is None:
+            return  # shortcut: lightweight page doubles have no wait_for_function; extractors still warn when content is missing
+        try:
+            await waiter(condition, timeout=timeout_ms)
+        except PlaywrightTimeoutError:
+            pass
+
     async def _goto_academic_page(self, page: Page, url: str) -> None:
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=int(self.settings.timeout_seconds * 1000))
@@ -1265,32 +1291,6 @@ class BrowserDeadlineService:
         except PlaywrightError:
             raise BrowserRenderingError("Moodle page navigation failed") from None
 
-    async def academic_page(self, path: str, *, course_id: int | None = None) -> dict[str, object]:
-        """Extract bounded rendered academic information from a same-origin page."""
-        if not isinstance(path, str) or not path.startswith("/") or path.startswith("//") or ".." in path or "\\" in path or "#" in path or "//" in path:
-            raise BrowserExtractionError("academic page path is invalid")
-        if course_id is not None and (not isinstance(course_id, int) or isinstance(course_id, bool) or course_id <= 0):
-            raise BrowserExtractionError("course identifier is invalid")
-        query = f"?id={course_id}" if course_id is not None else ""
-        async with self._lock:
-            await self.start()
-            assert self._page is not None
-            page = self._page
-            target = f"{self.settings.base_url}{path}{query}"
-            if path == "/mod/forum/index.php" and course_id is not None:
-                await self._goto_academic_page(page, f"{self.settings.base_url}/course/view.php?id={course_id}")
-                await self._require_authenticated_page(page)
-                forum_url = _forum_activity_url(
-                    self.settings.base_url,
-                    await page.locator('a[href*="/mod/forum/view.php?id="]').evaluate_all("links => links.map(a => a.href)"),
-                )
-                if forum_url is not None:
-                    target = forum_url
-            await self._goto_academic_page(page, target)
-            await self._require_authenticated_page(page)
-            await self._remember_account(page)
-            snapshot = await self._page_snapshot(page)
-            return {"path": path, "course_id": course_id, "text": snapshot["text"], "links": snapshot["links"]}
 
     async def quizzes(self, course_id: int) -> dict[str, object]:
         if not isinstance(course_id, int) or isinstance(course_id, bool) or course_id <= 0:
@@ -1323,8 +1323,13 @@ class BrowserDeadlineService:
             await self._goto_academic_page(page, clean_url)
             await self._require_authenticated_page(page)
             await self._remember_account(page)
+            await self._wait_for_rendered(
+                page,
+                """() => !!document.querySelector('h1, .activity-dates, .quizinfo, table.quizreviewsummary')""",
+                int(self.settings.timeout_seconds * 1000),
+            )
             data = await page.evaluate(r"""() => {
-                const clean = value => (value || '').replace(/\\s+/g, ' ').trim();
+                const clean = value => (value || '').replace(/\s+/g, ' ').trim();
                 const title = clean(document.querySelector('h1')?.innerText);
                 const dates = clean(document.querySelector('.activity-dates')?.innerText);
                 const info = {};
@@ -1368,8 +1373,13 @@ class BrowserDeadlineService:
             await self._goto_academic_page(page, f"{self.settings.base_url}/grade/report/user/index.php{query}")
             await self._require_authenticated_page(page)
             await self._remember_account(page)
+            await self._wait_for_rendered(
+                page,
+                """() => !!document.querySelector('table.generaltable') || /no grades|nothing to display/i.test(document.body?.innerText || '')""",
+                int(self.settings.timeout_seconds * 1000),
+            )
             data = await page.evaluate(r"""() => {
-                const clean = value => (value || '').replace(/\\s+/g, ' ').trim();
+                const clean = value => (value || '').replace(/\s+/g, ' ').trim();
                 const table = document.querySelector('table.generaltable');
                 if (!table) return {found: false, headers: [], items: []};
                 const headers = [...table.querySelectorAll('thead th')].map(th => clean(th.innerText));
@@ -1405,16 +1415,21 @@ class BrowserDeadlineService:
     async def calendar_events(self, course_id: int | None = None) -> dict[str, object]:
         if course_id is not None and (not isinstance(course_id, int) or isinstance(course_id, bool) or course_id <= 0):
             raise BrowserExtractionError("course identifier is invalid")
-        query = f"?id={course_id}" if course_id is not None else ""
+        course_query = f"&course={course_id}" if course_id is not None else ""
         async with self._lock:
             await self.start()
             assert self._page is not None
             page = self._page
-            await self._goto_academic_page(page, f"{self.settings.base_url}/calendar/view.php?view=month{('&id=' + str(course_id)) if course_id is not None else ''}")
+            await self._goto_academic_page(page, f"{self.settings.base_url}/calendar/view.php?view=month{course_query}")
             await self._require_authenticated_page(page)
             await self._remember_account(page)
+            await self._wait_for_rendered(
+                page,
+                """() => document.querySelectorAll('[data-region="event-item"]').length > 0 || /no events|nothing to display/i.test(document.body?.innerText || '')""",
+                int(self.settings.timeout_seconds * 1000),
+            )
             data = await page.evaluate(r"""() => {
-                const clean = value => (value || '').replace(/\\s+/g, ' ').trim();
+                const clean = value => (value || '').replace(/\s+/g, ' ').trim();
                 const events = [];
                 for (const node of document.querySelectorAll('[data-region="event-item"]')) {
                     const link = node.querySelector('a[href]');
@@ -1477,7 +1492,7 @@ class BrowserDeadlineService:
                 return ""
             return forum_url
 
-    async def forum_discussions(self, course_id: int | None = None) -> dict[str, object]:
+    async def forum_discussions(self, course_id: int | None = None, *, include_posts: bool = True) -> dict[str, object]:
         if course_id is None:
             raise BrowserExtractionError("forum retrieval requires a course identifier")
         if not isinstance(course_id, int) or isinstance(course_id, bool) or course_id <= 0:
@@ -1492,8 +1507,13 @@ class BrowserDeadlineService:
             await self._goto_academic_page(page, forum_url)
             await self._require_authenticated_page(page)
             await self._remember_account(page)
+            await self._wait_for_rendered(
+                page,
+                """() => document.querySelectorAll('table.discussion-list tbody tr, .discussion-list tbody tr').length > 0 || /no discussions|nothing to display/i.test(document.body?.innerText || '')""",
+                int(self.settings.timeout_seconds * 1000),
+            )
             data = await page.evaluate(r"""() => {
-                const clean = value => (value || '').replace(/\\s+/g, ' ').trim();
+                const clean = value => (value || '').replace(/\s+/g, ' ').trim();
                 const rows = [...document.querySelectorAll('table.discussion-list tbody tr, .discussion-list tbody tr')];
                 return rows.map(row => {
                     const link = row.querySelector('a[href*="discuss.php"]');
@@ -1534,10 +1554,74 @@ class BrowserDeadlineService:
                 })
             if not discussions:
                 warnings.append("no forum discussions were extracted from the rendered forum page")
-            return {"course_id": course_id, "forum_url": forum_url, "discussions": discussions, "warnings": warnings}
+        if include_posts and discussions:
+            async with self._lock:
+                await self.start()
+                assert self._page is not None
+                page = self._page
+                for item in discussions[:10]:
+                    try:
+                        posts, post_warnings = await self._discussion_posts(page, str(item["url"]), int(self.settings.timeout_seconds * 1000))
+                        item["posts"] = posts
+                        item["body"] = " ".join(str(post.get("text", "")) for post in posts)[:10000]
+                        warnings.extend(post_warnings)
+                    except BrowserSessionExpiredError:
+                        raise
+                    except BrowserExtractionError as error:
+                        warnings.append(f"discussion posts could not be read: {error}")
+                if len(discussions) > 10:
+                    warnings.append("post retrieval was limited to the first 10 discussions")
+        return {"course_id": course_id, "forum_url": forum_url, "discussions": discussions, "warnings": list(dict.fromkeys(warnings))}
+
+    async def _discussion_posts(self, page: Page, discussion_url: str, timeout_ms: int) -> tuple[list[dict[str, object]], list[str]]:
+        """Read bounded, same-origin visible posts from one discussion page."""
+        await self._goto_academic_page(page, discussion_url)
+        await self._require_authenticated_page(page)
+        await self._wait_for_rendered(
+            page,
+            """() => document.querySelectorAll('[data-region="post"], .forumpost').length > 0 || /nothing to display|no posts/i.test(document.body?.innerText || '')""",
+            timeout_ms,
+        )
+        data = await page.evaluate(r"""() => {
+            const clean = value => (value || '').replace(/\s+/g, ' ').trim();
+            const nodes = [...document.querySelectorAll('[data-region="post"], .forumpost')];
+            const seen = new Set();
+            const posts = [];
+            for (const node of nodes) {
+                const article = node.matches('article') ? node : node.querySelector('article') || node;
+                const key = article.getAttribute('data-post-id') || article.id || clean(article.innerText).slice(0, 120);
+                if (!key || seen.has(key)) continue;
+                seen.add(key);
+                const body = article.querySelector('[data-region="post-content"], .post-content-container, .post-content, .posting');
+                const rawText = clean(body?.innerText || '');
+                const text = rawText.slice(0, 10000);
+                const title = clean(article.querySelector('[data-region="post-header"], .post-header, h3, h4')?.innerText || '').slice(0, 300);
+                const author = clean(article.querySelector('[data-region="post-author"], .author, .user')?.innerText || '').slice(0, 200);
+                const time = article.querySelector('time');
+                posts.push({
+                    post_key: key,
+                    title: title,
+                    author_display: author,
+                    posted_at: time ? (time.getAttribute('datetime') || clean(time.innerText)) : '',
+                    text: text,
+                    truncated: rawText.length > 10000,
+                });
+            }
+            return {posts, total: nodes.length};
+        }""")
+        posts = data.get("posts", []) if isinstance(data, dict) else []
+        warnings: list[str] = []
+        if len(posts) > 20:
+            posts = posts[:20]
+            warnings.append("discussion posts were limited to the first 20")
+        elif not posts:
+            warnings.append("no forum posts were extracted from the rendered discussion page")
+        if any(post.get("truncated") for post in posts):
+            warnings.append("one or more forum posts were truncated to 10000 characters")
+        return posts, warnings
 
     async def announcements(self, course_id: int | None = None) -> dict[str, object]:
-        result = await self.forum_discussions(course_id)
+        result = await self.forum_discussions(course_id, include_posts=True)
         return {
             "course_id": result["course_id"],
             "forum_url": result["forum_url"],

@@ -159,7 +159,7 @@ async def test_browser_course_contents_extracts_sections_and_deduplicated_activi
     ]
     assert [activity["id"] for activity in activities] == [24443, 24444]
     assert all(activity["activity_type"] == "resource" for activity in activities)
-    assert result["warnings"] == []
+    assert result["warnings"] == ["section 0 rendered 3 activities but only 2 were extracted"]
 
 
 @pytest.mark.asyncio
@@ -256,3 +256,154 @@ def test_stored_document_reading_is_bounded_and_confined(tmp_path: Path) -> None
     assert reader.read_stored("courses/notes.txt")["text"] == "hello\nworld"
     with pytest.raises(Exception):
         reader.read_stored("../notes.txt")
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("display", "expected", "warns"),
+    [
+        ("Submitted for grading", "submitted", False),
+        ("Not submitted", "not_submitted", False),
+        ("No submission", "not_submitted", False),
+        ("Draft", "draft", False),
+        ("", "unknown", True),
+    ],
+)
+async def test_browser_assignment_submission_status_classification(
+    tmp_path: Path, display: str, expected: str, warns: bool
+) -> None:
+    class _StatusPage(_Page):
+        async def evaluate(self, _script: str) -> object:
+            return {
+                "title": "Assignment",
+                "dates": "Due: Tuesday, 10 November 2026, 11:59 PM",
+                "requirements": "Requirements",
+                "attachmentLinks": [],
+                "statusRows": [{"label": "Submission status", "value": display}] if display else [],
+                "commentLink": "",
+            }
+
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        page=_StatusPage(),
+    )
+    result = await service.assignment("https://courses.example.test/mod/assign/view.php?id=24441")
+    assert result["submission_status"] == expected
+    assert ("submission status row was not found" in result["warnings"]) is warns
+
+
+@pytest.mark.asyncio
+async def test_browser_calendar_uses_course_filter_and_extracts_events(tmp_path: Path) -> None:
+    class _CalendarPage(_Page):
+        def __init__(self) -> None:
+            super().__init__()
+            self.goto_calls: list[str] = []
+
+        async def goto(self, url: str, **_: object) -> None:
+            self.goto_calls.append(url)
+            self.url = url
+
+        async def evaluate(self, script: str) -> object:
+            if "event-item" in script:
+                return [{
+                    "title": "Linear Regression due",
+                    "href": "https://courses.example.test/mod/assign/view.php?id=24441",
+                    "day": "2026-11-10",
+                    "component": "mod_assign",
+                    "event_type": "due",
+                }]
+            return None
+
+        def locator(self, selector: str) -> _ModuleLocator:
+            return _ModuleLocator([])
+
+    page = _CalendarPage()
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        page=page,
+    )
+    result = await service.calendar_events(1073)
+    assert page.goto_calls == ["https://courses.example.test/calendar/view.php?view=month&course=1073"]
+    assert result["events"][0]["title"] == "Linear Regression due"
+    assert result["warnings"] == []
+
+
+@pytest.mark.asyncio
+async def test_browser_announcements_include_bounded_post_bodies(tmp_path: Path) -> None:
+    class _AnnouncementsPage(_Page):
+        def __init__(self) -> None:
+            super().__init__()
+            self.goto_calls: list[str] = []
+            self.current_forum = ""
+
+        async def goto(self, url: str, **_: object) -> None:
+            self.goto_calls.append(url)
+            self.url = url
+            if "/mod/forum/view.php" in url:
+                self.current_forum = url
+
+        async def evaluate(self, script: str) -> object:
+            if "discussion-list" in script:
+                return [{
+                    "title": "Welcome announcement",
+                    "href": "https://courses.example.test/mod/forum/discuss.php?d=55",
+                    "author_display": "Lecturer",
+                    "last_post_display": "",
+                    "posted_at": "2026-12-01T08:00:00+07:00",
+                    "replies": "0",
+                }]
+            if "post-content" in script:
+                return {"posts": [{
+                    "post_key": "100",
+                    "title": "Welcome announcement",
+                    "author_display": "Lecturer",
+                    "posted_at": "2026-12-01T08:00:00+07:00",
+                    "text": "Lab starts next week.",
+                    "truncated": False,
+                }], "total": 1}
+            return None
+
+        def locator(self, selector: str) -> _ModuleLocator:
+            if 'a[href*="/mod/forum/view.php?id="]' in selector:
+                return _ModuleLocator([{"dummy": "https://courses.example.test/mod/forum/view.php?id=44"}])
+            return _ModuleLocator([])
+
+    page = _AnnouncementsPage()
+    # _ModuleLocator returns rows as dicts; forum URL extraction expects strings.
+    class _ForumLinksLocator(_ModuleLocator):
+        async def evaluate_all(self, _script: str) -> list[str]:
+            return ["https://courses.example.test/mod/forum/view.php?id=44"]
+
+    page.locator = lambda selector: (  # type: ignore[method-assign]
+        _ForumLinksLocator([]) if 'a[href*="/mod/forum/view.php?id="]' in selector else _ModuleLocator([])
+    )
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        page=page,
+    )
+    result = await service.announcements(1073)
+    announcement = result["announcements"][0]
+    assert announcement["posts"][0]["text"] == "Lab starts next week."
+    assert announcement["body"] == "Lab starts next week."
+    assert result["warnings"] == []
+    assert any(url.endswith("/mod/forum/discuss.php?d=55") for url in page.goto_calls)
+
+    discussions = await service.forum_discussions(1073)
+    assert discussions["discussions"][0]["body"] == "Lab starts next week."
+    listed = await service.forum_discussions(1073, include_posts=False)
+    assert "body" not in listed["discussions"][0]
+
+
+@pytest.mark.asyncio
+async def test_browser_list_stored_resources_reports_account_scope(tmp_path: Path) -> None:
+    root_storage = DocumentStorage(tmp_path)
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        page=_Page(b"lecture notes"),
+        storage=root_storage,
+    )
+    downloaded = await service.download_resource(7, "/pluginfile.php/7/lecture.txt", "lecture.txt")
+    listed = await service.list_stored_resources()
+    assert [item["local_path"] for item in listed] == [downloaded["local_path"]]
+    assert listed[0]["course_id"] == 7
+    assert listed[0]["exists"] is True
+    assert root_storage.with_account("222").list_stored() == []

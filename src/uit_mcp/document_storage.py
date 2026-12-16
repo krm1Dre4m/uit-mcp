@@ -193,6 +193,36 @@ class DocumentStorage:
             status=status,
         )
 
+    def list_stored(self) -> list[dict[str, object]]:
+        """List manifest-associated stored documents for this account scope."""
+        documents: list[dict[str, object]] = []
+        for path in sorted(self.manifests_root.glob("*.json")):
+            try:
+                course_id = int(path.stem)
+                manifest = self.load_manifest(course_id)
+            except (ValueError, StorageError):
+                continue
+            for entry in manifest.entries.values():
+                if entry.status != "downloaded":
+                    continue
+                local = self.root / Path(entry.local_relative_path)
+                try:
+                    _safe_relative(local, self.root)
+                except StorageError:
+                    continue
+                documents.append({
+                    "course_id": entry.course_id,
+                    "section_id": entry.section_id,
+                    "module_id": entry.module_id,
+                    "filename": entry.original_filename,
+                    "local_path": entry.local_relative_path,
+                    "size": local.stat().st_size if local.is_file() else entry.expected_file_size,
+                    "sha256": entry.downloaded_file_sha256,
+                    "modified_at": entry.moodle_modified_at.isoformat() if entry.moodle_modified_at else None,
+                    "exists": local.is_file(),
+                })
+        return documents
+
     def is_unchanged(self, entry: ManifestEntry, resource: ResourceMetadata, path: Path) -> bool:
         """Only skip when Moodle identity metadata is sufficiently unambiguous."""
         if entry.status != "downloaded" or not path.is_file():
