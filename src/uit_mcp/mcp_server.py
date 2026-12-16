@@ -242,12 +242,11 @@ def build_mcp_server(
             @server.tool(name="get_quiz_info", description="Read structured quiz information and attempt status.", annotations=READ_ONLY_ANNOTATIONS)
             async def get_quiz_info(quiz_url: str) -> dict[str, Any]:
                 return _jsonable(await browser_deadlines.quiz_info(quiz_url))
-            @server.tool(name="get_auth_status", description="Verify browser authentication against the rendered Moodle dashboard.", annotations=READ_ONLY_ANNOTATIONS)
+            @server.tool(name="get_auth_status", description="Verify browser authentication against the rendered Moodle dashboard and report connected, disconnected, expired, or connection_failed state.", annotations=READ_ONLY_ANNOTATIONS)
             async def get_auth_status() -> dict[str, Any]:
                 return {
                     "backend": "browser",
-                    "authenticated": await browser_deadlines.authentication_status(),
-                    "reauthenticate_with": "uit-mcp-login",
+                    **(await browser_deadlines.authentication_state()),
                 }
             @server.tool(name="get_capabilities", description="Report backend capability matrix.", annotations=READ_ONLY_ANNOTATIONS)
             async def get_capabilities() -> dict[str, Any]: return {"backend": "browser", "read_only": True, "submission_enabled": False, "deadline_filters": ["7_days", "30_days", "3_months", "6_months"]}

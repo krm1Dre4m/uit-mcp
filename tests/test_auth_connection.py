@@ -1,0 +1,352 @@
+﻿from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from mcp.shared.memory import create_connected_server_and_client_session
+from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
+from uit_mcp import auth as auth_module
+from uit_mcp import browser_deadlines as browser_module
+from uit_mcp.browser_deadlines import BrowserDeadlineService
+from uit_mcp.config import Settings
+from uit_mcp.errors import MissingConfigurationError
+from uit_mcp.mcp_server import build_mcp_server
+
+
+class _Locator:
+    def __init__(self, *, count: int = 0, body_class: str = "") -> None:
+        self._count = count
+        self._body_class = body_class
+
+    async def get_attribute(self, _name: str) -> str:
+        return self._body_class
+
+    async def count(self) -> int:
+        return self._count
+
+
+class _FakePage:
+    def __init__(self, account: object = "111", *, body_class: str = "", redirect: bool = False, failure: Exception | None = None) -> None:
+        self.url = "https://courses.example.test/"
+        self.account = account
+        self.body_class = body_class
+        self.redirect = redirect
+        self.failure = failure
+        self.context = self
+        self.goto_calls: list[str] = []
+        self.closed = False
+
+    async def goto(self, url: str, **_: object) -> None:
+        self.goto_calls.append(url)
+        if self.failure is not None:
+            raise self.failure
+        self.url = "https://courses.example.test/login/index.php" if self.redirect else f"https://courses.example.test/my/"
+
+    async def evaluate(self, _script: str) -> object:
+        return self.account
+
+    def locator(self, selector: str) -> _Locator:
+        if selector == "body":
+            return _Locator(count=1, body_class=self.body_class)
+        if "logout" in selector:
+            return _Locator(count=1)
+        return _Locator()
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _FakeContext:
+    def __init__(self, page: _FakePage) -> None:
+        self.page = page
+        self.closed = False
+        self.request = None
+
+    async def new_page(self) -> _FakePage:
+        return self.page
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _FakeBrowser:
+    def __init__(self, context: _FakeContext) -> None:
+        self.context = context
+        self.closed = False
+
+    async def new_context(self, **_: object) -> _FakeContext:
+        return self.context
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _FakePlaywright:
+    def __init__(self, page: _FakePage) -> None:
+        self.page = page
+        self.closed = False
+        self.chromium = SimpleNamespace(launch=self._launch)
+
+    async def _launch(self, **_: object) -> _FakeBrowser:
+        self.context = _FakeContext(self.page)
+        return _FakeBrowser(self.context)
+
+    async def stop(self) -> None:
+        self.closed = True
+
+
+class _PlaywrightManager:
+    def __init__(self, page: _FakePage, fail_on_start: Exception | None = None) -> None:
+        self.page = page
+        self.fail_on_start = fail_on_start
+        self.instance: _FakePlaywright | None = None
+
+    async def start(self) -> _FakePlaywright:
+        if self.fail_on_start is not None:
+            raise self.fail_on_start
+        self.instance = _FakePlaywright(self.page)
+        return self.instance
+
+
+def _install_browser(monkeypatch: pytest.MonkeyPatch, page: _FakePage, *, fail_on_start: Exception | None = None) -> _PlaywrightManager:
+    manager = _PlaywrightManager(page, fail_on_start=fail_on_start)
+    monkeypatch.setattr(browser_module, "async_playwright", lambda: manager)
+    return manager
+
+
+@pytest.mark.asyncio
+async def test_owned_browser_reports_disconnected_without_auth_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = _install_browser(monkeypatch, _FakePage())
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", auth_state_path=tmp_path / "missing.json", storage_root=tmp_path)
+    )
+    state = await service.authentication_state()
+    assert state["state"] == "disconnected"
+    assert state["authenticated"] is False
+    assert state["reauthenticate_with"] == "uit-mcp-login"
+    assert manager.instance is None
+
+
+@pytest.mark.asyncio
+async def test_owned_browser_reuses_page_and_reloads_replaced_auth_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    auth_path = tmp_path / "state.json"
+    auth_path.write_text("{}", encoding="utf-8")
+    first_page = _FakePage("111")
+    manager = _install_browser(monkeypatch, first_page)
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", auth_state_path=auth_path, storage_root=tmp_path)
+    )
+    first = await service.authentication_state()
+    assert first["state"] == "connected"
+    assert service._account_id == "111"
+    first_context = manager.instance.context  # type: ignore[union-attr]
+    assert await service.authentication_status() is True
+    assert first_context.closed is False
+
+    second_page = _FakePage("222")
+    manager.page = second_page
+    auth_path.write_text('{"changed": true}', encoding="utf-8")
+    second = await service.authentication_state()
+    assert second["state"] == "connected"
+    assert first_context.closed is True
+    assert service._account_id == "222"
+    assert second_page.goto_calls == ["https://courses.example.test/my/"]
+    assert await service.authentication_status() is True
+    assert first_page.goto_calls[-1] == "https://courses.example.test/my/"
+
+
+@pytest.mark.asyncio
+async def test_deleted_auth_state_closes_owned_browser_and_blocks_academic_calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    auth_path = tmp_path / "state.json"
+    auth_path.write_text("{}", encoding="utf-8")
+    page = _FakePage("111")
+    manager = _install_browser(monkeypatch, page)
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", auth_state_path=auth_path, storage_root=tmp_path)
+    )
+    assert (await service.authentication_state())["state"] == "connected"
+    context = manager.instance.context  # type: ignore[union-attr]
+    auth_path.unlink()
+    state = await service.authentication_state()
+    assert state["state"] == "disconnected"
+    assert context.closed is True
+    assert service._account_id is None
+    with pytest.raises(MissingConfigurationError, match="Saved browser authentication state"):
+        await service.courses()
+    with pytest.raises(MissingConfigurationError):
+        await service.read_resource("courses/anything.txt")
+
+
+@pytest.mark.asyncio
+async def test_auth_reload_failure_reports_connection_failed_and_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    auth_path = tmp_path / "state.json"
+    auth_path.write_text("{}", encoding="utf-8")
+    page = _FakePage("111")
+    manager = _install_browser(monkeypatch, page)
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", auth_state_path=auth_path, storage_root=tmp_path)
+    )
+    assert (await service.authentication_state())["state"] == "connected"
+    old_context = manager.instance.context  # type: ignore[union-attr]
+
+    async def fail_start() -> None:
+        raise PlaywrightError("sensitive path C:/private/state.json")
+
+    manager.start = fail_start  # type: ignore[method-assign]
+    auth_path.write_text('{"replacement": true}', encoding="utf-8")
+    state = await service.authentication_state()
+    assert state["state"] == "connection_failed"
+    assert state["authenticated"] is False
+    assert "private" not in str(state)
+    assert old_context.closed is True
+    assert service._account_id is None
+
+
+@pytest.mark.asyncio
+async def test_injected_page_reports_all_states_without_disk_auth_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = _install_browser(monkeypatch, _FakePage())
+    settings = Settings(base_url="https://courses.example.test", backend_mode="browser", auth_state_path=tmp_path / "missing.json", storage_root=tmp_path)
+    connected = BrowserDeadlineService(settings, page=_FakePage("111"))  # type: ignore[arg-type]
+    assert (await connected.authentication_state())["state"] == "connected"
+    assert connected._page is not None
+
+    expired = BrowserDeadlineService(settings, page=_FakePage(redirect=True))  # type: ignore[arg-type]
+    assert (await expired.authentication_state())["state"] == "expired"
+
+    failed = BrowserDeadlineService(settings, page=_FakePage(failure=PlaywrightTimeoutError("private /tmp/state.json")))  # type: ignore[arg-type]
+    failed_state = await failed.authentication_state()
+    assert failed_state["state"] == "connection_failed"
+    assert failed_state["message"] == "Moodle authentication check timed out"
+    assert "private" not in str(failed_state)
+    assert manager.instance is None
+
+
+@pytest.mark.asyncio
+async def test_auth_state_switch_updates_account_scoped_storage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    auth_path = tmp_path / "state.json"
+    auth_path.write_text("{}", encoding="utf-8")
+    first_page = _FakePage("111")
+    manager = _install_browser(monkeypatch, first_page)
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", auth_state_path=auth_path, storage_root=tmp_path)
+    )
+    await service.authentication_state()
+    assert service._account_scope() == "111"
+    auth_path.write_text('{"account": "222"}', encoding="utf-8")
+    manager.page = _FakePage("222")
+    await service.authentication_state()
+    assert service._account_scope() == "222"
+    assert (await service.list_stored_resources()) == []
+
+
+@pytest.mark.asyncio
+async def test_mcp_get_auth_status_exposes_connection_state_and_keeps_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_browser(monkeypatch, _FakePage())
+    settings = Settings(base_url="https://courses.example.test", backend_mode="browser", auth_state_path=tmp_path / "missing.json", storage_root=tmp_path)
+    service = BrowserDeadlineService(settings)
+    server = build_mcp_server(settings=settings, browser_deadlines=service)
+    async with create_connected_server_and_client_session(server) as session:
+        await session.initialize()
+        tools = (await session.list_tools()).tools
+        assert len(tools) == 24
+        result = await session.call_tool("get_auth_status", {})
+    assert result.isError is False, result.content
+    payload = result.structuredContent["result"] if "result" in result.structuredContent else result.structuredContent
+    assert payload["backend"] == "browser"
+    assert payload["state"] == "disconnected"
+    assert payload["authenticated"] is False
+    assert payload["reauthenticate_with"] == "uit-mcp-login"
+
+
+class _SyncPage:
+    def __init__(self, *, url: str = "https://courses.example.test/my/", body_class: str = "") -> None:
+        self.url = url
+        self.body_class = body_class
+
+    def goto(self, url: str, **_: object) -> None:
+        self.url = url
+
+    def locator(self, _selector: str) -> SimpleNamespace:
+        return SimpleNamespace(get_attribute=lambda _name: self.body_class)
+
+
+class _SyncContext:
+    def __init__(self, page: _SyncPage, storage: list[str], failure: Exception | None = None) -> None:
+        self.page = page
+        self.storage = storage
+        self.failure = failure
+
+    def new_page(self) -> _SyncPage:
+        return self.page
+
+    def storage_state(self, *, path: str) -> None:
+        self.storage.append(path)
+        if self.failure is not None:
+            raise self.failure
+        Path(path).write_text("{}", encoding="utf-8")
+
+
+class _SyncBrowser:
+    def __init__(self, context: _SyncContext) -> None:
+        self.context = context
+        self.closed = False
+
+    def new_context(self) -> _SyncContext:
+        return self.context
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _SyncChromium:
+    def __init__(self, context: _SyncContext) -> None:
+        self.context = context
+
+    def launch(self, *, headless: bool) -> _SyncBrowser:
+        assert headless is False
+        return _SyncBrowser(self.context)
+
+
+class _SyncPlaywright:
+    def __init__(self, context: _SyncContext) -> None:
+        self.chromium = _SyncChromium(context)
+
+    def __enter__(self) -> "_SyncPlaywright":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+
+def _install_sync_login(monkeypatch: pytest.MonkeyPatch, page: _SyncPage, storage: list[str], *, failure: Exception | None = None) -> None:
+    context = _SyncContext(page, storage, failure=failure)
+    monkeypatch.setattr(auth_module, "sync_playwright", lambda: _SyncPlaywright(context))
+    monkeypatch.setattr("builtins.input", lambda _prompt: "")
+
+
+def test_save_interactive_auth_state_writes_atomically_and_leaves_no_temp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "state.json"
+    path.write_text("old", encoding="utf-8")
+    storage: list[str] = []
+    page = _SyncPage()
+    _install_sync_login(monkeypatch, page, storage)
+    saved = auth_module.save_interactive_auth_state(Settings(auth_state_path=path))
+    assert saved == path
+    assert path.read_text(encoding="utf-8") == "{}"
+    assert len(storage) == 1 and storage[0] != str(path)
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_save_interactive_auth_state_preserves_existing_file_on_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "state.json"
+    path.write_text("old", encoding="utf-8")
+    storage: list[str] = []
+    page = _SyncPage()
+    _install_sync_login(monkeypatch, page, storage, failure=OSError("disk full"))
+    with pytest.raises(OSError):
+        auth_module.save_interactive_auth_state(Settings(auth_state_path=path))
+    assert path.read_text(encoding="utf-8") == "old"
+    assert list(tmp_path.glob("*.tmp")) == []

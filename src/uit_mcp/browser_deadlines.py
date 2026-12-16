@@ -350,6 +350,7 @@ class BrowserDeadlineService:
     def __init__(self, settings: Settings, *, page: Page | None = None, storage: DocumentStorage | None = None) -> None:
         self.settings = settings
         self._page = page
+        self._owns_page = page is None
         self._playwright: Playwright | None = None
         self._browser: Browser | None = None
         self._context: BrowserContext | None = None
@@ -357,6 +358,7 @@ class BrowserDeadlineService:
         self._storage_is_explicit = storage is not None
         self.storage = storage or DocumentStorage(settings.storage_root)
         self._account_id: str | None = None
+        self._loaded_auth_signature: str | None = None
 
     def set_account_id(self, value: str | None) -> None:
         """Set a non-secret account scope identifier for browser storage; fail closed if absent."""
@@ -386,11 +388,44 @@ class BrowserDeadlineService:
             raise AuthenticationError("Authenticated browser identity is unavailable; cannot scope stored documents to an account")
         return self._account_id
 
-    async def start(self) -> None:
-        if self._page is not None:
+    def _auth_state_signature(self) -> str | None:
+        try:
+            return hashlib.sha256(self.settings.auth_state_path.read_bytes()).hexdigest()
+        except OSError:
+            return None
+
+    async def _close_owned_browser(self) -> None:
+        if not self._owns_page:
             return
-        if not self.settings.auth_state_path.is_file():
+        context, browser, playwright = self._context, self._browser, self._playwright
+        self._page = None
+        self._context = None
+        self._browser = None
+        self._playwright = None
+        self._account_id = None
+        self._loaded_auth_signature = None
+        for resource in (context, browser, playwright):
+            if resource is None:
+                continue
+            try:
+                if resource is playwright:
+                    await resource.stop()
+                else:
+                    await resource.close()
+            except Exception:
+                pass
+
+    async def start(self) -> None:
+        if self._page is not None and not self._owns_page:
+            return  # injected page/test double; never touch disk state
+        signature = self._auth_state_signature()
+        if signature is None:
+            await self._close_owned_browser()
             raise MissingConfigurationError("Saved browser authentication state was not found")
+        if self._page is not None and signature == self._loaded_auth_signature:
+            return
+        if self._page is not None:
+            await self._close_owned_browser()
         try:
             self._playwright = await async_playwright().start()
             self._browser = await self._playwright.chromium.launch(headless=self.settings.headless)
@@ -399,17 +434,15 @@ class BrowserDeadlineService:
                 timezone_id="Asia/Ho_Chi_Minh",
             )
             self._page = await self._context.new_page()
+            self._loaded_auth_signature = signature
         except Exception:
-            await self.aclose()
+            await self._close_owned_browser()
             raise BrowserRenderingError("browser launch or authentication-state loading failed") from None
 
     async def aclose(self) -> None:
-        if self._context is not None:
-            await self._context.close()
-        if self._browser is not None:
-            await self._browser.close()
-        if self._playwright is not None:
-            await self._playwright.stop()
+        if self._owns_page:
+            await self._close_owned_browser()
+            return
         self._page = None
         self._context = None
         self._browser = None
@@ -448,12 +481,26 @@ class BrowserDeadlineService:
             raise BrowserRenderingError(f"Moodle navigation left the expected page ({urlsplit(page.url).path})")
 
 
-    async def authentication_status(self) -> bool:
-        """Verify the saved state against Moodle's rendered dashboard."""
+    async def authentication_state(self) -> dict[str, object]:
+        """Verify saved state against Moodle and report a safe connection state."""
+        def result(state: str, message: str) -> dict[str, object]:
+            return {
+                "state": state,
+                "authenticated": state == "connected",
+                "message": message,
+                "reauthenticate_with": "uit-mcp-login",
+            }
+
         async with self._lock:
-            if self._page is None and not self.settings.auth_state_path.is_file():
-                return False
-            await self.start()
+            if self._owns_page and self._auth_state_signature() is None:
+                await self._close_owned_browser()
+                return result("disconnected", "Saved browser authentication state was not found")
+            try:
+                await self.start()
+            except MissingConfigurationError:
+                return result("disconnected", "Saved browser authentication state was not found")
+            except BrowserRenderingError:
+                return result("connection_failed", "Could not launch the browser or load saved authentication state")
             assert self._page is not None
             page = self._page
             try:
@@ -463,13 +510,17 @@ class BrowserDeadlineService:
                     timeout=int(self.settings.timeout_seconds * 1000),
                 )
             except PlaywrightTimeoutError:
-                raise BrowserRenderingError("Moodle authentication check timed out") from None
+                return result("connection_failed", "Moodle authentication check timed out")
             except PlaywrightError:
-                raise BrowserRenderingError("Moodle authentication check failed") from None
+                return result("connection_failed", "Moodle authentication check failed")
             if not await self._session_is_authenticated(page):
-                return False
+                return result("expired", _SESSION_EXPIRED_MESSAGE)
             await self._remember_account(page)
-            return True
+            return result("connected", "Browser session is authenticated")
+
+    async def authentication_status(self) -> bool:
+        """Verify the saved state against Moodle's rendered dashboard."""
+        return bool((await self.authentication_state())["authenticated"])
 
     async def _select_all_courses_filter(self, page: Page) -> None:
         """Reset the course overview filter/search before collecting cards."""
@@ -1138,12 +1189,11 @@ class BrowserDeadlineService:
         """List documents already downloaded into this account's storage scope."""
         if self._storage_is_explicit:
             return self.storage.list_stored()
-        if self._account_id is None:
-            async with self._lock:
-                await self.start()
-                assert self._page is not None
-                await self._establish_account(self._page)
-        return self._scoped_storage().list_stored()
+        async with self._lock:
+            await self.start()
+            assert self._page is not None
+            await self._establish_account(self._page)
+            return self._scoped_storage().list_stored()
 
     async def find_resources(
         self,
@@ -1288,12 +1338,11 @@ class BrowserDeadlineService:
         if self._storage_is_explicit:
             storage = self.storage
         else:
-            if self._account_id is None:
-                async with self._lock:
-                    await self.start()
-                    assert self._page is not None
-                    await self._establish_account(self._page)
-            storage = self._scoped_storage()
+            async with self._lock:
+                await self.start()
+                assert self._page is not None
+                await self._establish_account(self._page)
+                storage = self._scoped_storage()
         return DocumentService(None, storage).read_stored(relative_path, max_chars=max_chars)  # type: ignore[arg-type]
 
     async def _same_origin_path(

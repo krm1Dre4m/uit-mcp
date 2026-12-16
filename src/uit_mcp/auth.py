@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import uuid
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
@@ -12,19 +14,33 @@ from .config import Settings
 
 def save_interactive_auth_state(settings: Settings) -> Path:
     settings.ensure_auth_state_parent()
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=False)
-        context = browser.new_context()
-        page = context.new_page()
-        page.goto(f"{settings.base_url}/login/index.php", wait_until="domcontentloaded")
-        print("Complete UIT SSO and any MFA in the browser window.")
-        input("After completing UIT SSO/MFA, press Enter here to verify the session... ")
-        page.goto(f"{settings.base_url}/my/", wait_until="domcontentloaded")
-        if "/login/" in page.url or "notloggedin" in (page.locator("body").get_attribute("class") or ""):
-            browser.close()
-            raise RuntimeError("Authentication was not confirmed; no session state was saved.")
-        context.storage_state(path=str(settings.auth_state_path))
-        browser.close()
+    temporary = settings.auth_state_path.with_name(
+        f".{settings.auth_state_path.name}.{uuid.uuid4().hex}.tmp"
+    )
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=False)
+            try:
+                context = browser.new_context()
+                page = context.new_page()
+                page.goto(f"{settings.base_url}/login/index.php", wait_until="domcontentloaded")
+                print("Complete UIT SSO and any MFA in the browser window.")
+                input("After completing UIT SSO/MFA, press Enter here to verify the session... ")
+                page.goto(f"{settings.base_url}/my/", wait_until="domcontentloaded")
+                if "/login/" in page.url or "notloggedin" in (page.locator("body").get_attribute("class") or ""):
+                    raise RuntimeError("Authentication was not confirmed; no session state was saved.")
+                context.storage_state(path=str(temporary))
+            finally:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+        os.replace(temporary, settings.auth_state_path)
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
     try:
         settings.auth_state_path.chmod(0o600)
     except OSError:
