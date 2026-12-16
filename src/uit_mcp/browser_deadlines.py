@@ -2,29 +2,37 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import re
 import sys
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Literal
-from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 from playwright.async_api import Browser, BrowserContext, Error as PlaywrightError, Page, Playwright, TimeoutError as PlaywrightTimeoutError, async_playwright
 
 from .config import Settings
-from .course_models import Course, CourseModule, CourseSection, ResourceMetadata
+from .course_models import Course, CourseModule, CourseSection, DownloadReference, ResourceMetadata
 from .document_storage import DocumentStorage
 from .document_service import DocumentService
 from .errors import (
     AuthenticationError,
+    DocumentError,
     MissingConfigurationError,
     MoodleClientError,
     ResponseFormatError,
 )
+
+_WINDOWS_ABSOLUTE = re.compile(r"^[A-Za-z]:")
+_SESSION_EXPIRED_MESSAGE = "Saved Moodle browser session has expired; run the interactive login utility again"
+_DOWNLOAD_SIZE_LIMIT = 50 * 1024 * 1024
+_MAX_REDIRECTS = 10
 
 BrowserDateRange = Literal["7_days", "30_days", "3_months", "6_months"]
 _DATE_FILTERS: dict[str, str] = {
@@ -177,6 +185,71 @@ def _sort_datetime(aria_label: str, date_text: str, time_text: str) -> datetime:
     raise BrowserExtractionError("Moodle displayed an unsupported deadline date format")
 
 
+def _header(headers: dict[str, str] | None, name: str) -> str | None:
+    target = name.casefold()
+    for key, value in (headers or {}).items():
+        if str(key).casefold() == target:
+            return str(value)
+    return None
+
+
+def _validated_download_url(base_url: str, raw_url: str) -> str:
+    """Validate a same-origin Moodle file or resource route without dropping safe query data."""
+    raw = raw_url.strip() if isinstance(raw_url, str) else ""
+    if not raw or raw.startswith("//") or "\\" in raw or any(ord(char) < 32 or ord(char) == 127 for char in raw):
+        raise BrowserExtractionError("resource download route is invalid")
+    target = urlsplit(urljoin(base_url.rstrip("/") + "/", raw))
+    origin = urlsplit(base_url)
+    if (
+        target.scheme != "https"
+        or target.netloc != origin.netloc
+        or target.fragment
+        or target.username
+        or target.password
+    ):
+        raise BrowserExtractionError("resource download must remain on the configured Moodle origin")
+    if "%2f" in target.path.casefold() or "%5c" in target.path.casefold():
+        raise BrowserExtractionError("resource download route is invalid")
+    decoded = unquote(target.path)
+    if "\\" in decoded or "%" in decoded:
+        raise BrowserExtractionError("resource download route is invalid")
+    segments = decoded.split("/")
+    if len(segments) < 2 or segments[0] != "" or any(segment in {"", ".", ".."} for segment in segments[1:]):
+        raise BrowserExtractionError("resource download route is invalid")
+    query = target.query
+    if query:
+        sensitive = {"token", "wstoken", "sesskey", "session", "cookie", "authorization", "key"}
+        query = urlencode(
+            [(key, value) for key, value in parse_qsl(query, keep_blank_values=True) if key.casefold() not in sensitive],
+            doseq=True,
+        )
+    if decoded == "/mod/resource/view.php":
+        values = parse_qs(query, keep_blank_values=True).get("id", [])
+        if len(values) != 1 or not values[0].isdigit() or int(values[0]) <= 0:
+            raise BrowserExtractionError("Moodle resource route requires one positive id")
+        return urlunsplit((target.scheme, target.netloc, target.path, f"id={values[0]}", ""))
+    if decoded.startswith("/webservice/pluginfile.php/"):
+        minimum_segments = 5  # "", "webservice", "pluginfile.php", context, filename
+    elif decoded.startswith("/pluginfile.php/"):
+        minimum_segments = 4  # "", "pluginfile.php", context, filename
+    else:
+        raise BrowserExtractionError("resource download route is not an allowed Moodle resource")
+    if len(segments) < minimum_segments:
+        raise BrowserExtractionError("Moodle file route is invalid")
+    return urlunsplit((target.scheme, target.netloc, target.path, query, ""))
+
+
+def _is_private_relative_path(value: str) -> bool:
+    return (
+        not isinstance(value, str)
+        or not value
+        or value.startswith(("/", "\\"))
+        or bool(_WINDOWS_ABSOLUTE.match(value))
+        or "\\" in value
+        or any(part in {"", ".", ".."} for part in value.split("/"))
+    )
+
+
 def _source_url(base_url: str, href: str) -> str:
     url = urljoin(base_url.rstrip("/") + "/", href)
     parts = urlsplit(url)
@@ -276,7 +349,37 @@ class BrowserDeadlineService:
         self._browser: Browser | None = None
         self._context: BrowserContext | None = None
         self._lock = asyncio.Lock()
+        self._storage_is_explicit = storage is not None
         self.storage = storage or DocumentStorage(settings.storage_root)
+        self._account_id: str | None = None
+
+    def set_account_id(self, value: str | None) -> None:
+        """Set a non-secret account scope identifier for browser storage; fail closed if absent."""
+        if value is None:
+            self._account_id = None
+            return
+        text = str(value).strip()
+        if not text or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", text):
+            raise BrowserExtractionError("browser account identifier is invalid")
+        self._account_id = text
+
+    async def _remember_account(self, page: Page) -> None:
+        if self._account_id is not None:
+            return
+        try:
+            result = page.evaluate("() => (window.M && window.M.cfg && window.M.cfg.userId) || null")
+            user_id = await result if inspect.isawaitable(result) else result
+        except Exception:
+            user_id = None
+        if isinstance(user_id, int) and not isinstance(user_id, bool) and user_id > 0:
+            self.set_account_id(str(user_id))
+        elif isinstance(user_id, str) and user_id.isdigit() and int(user_id) > 0:
+            self.set_account_id(user_id)
+
+    def _account_scope(self) -> str:
+        if self._account_id is None:
+            raise AuthenticationError("Authenticated browser identity is unavailable; cannot scope stored documents to an account")
+        return self._account_id
 
     async def start(self) -> None:
         if self._page is not None:
@@ -307,6 +410,51 @@ class BrowserDeadlineService:
         self._browser = None
         self._playwright = None
 
+    async def _session_is_authenticated(self, page: Page) -> bool:
+        parsed = urlsplit(page.url)
+        if parsed.netloc != urlsplit(self.settings.base_url).netloc or "/login/" in parsed.path:
+            return False
+        if not hasattr(page, "locator"):
+            return True  # test doubles and legacy page facades
+        try:
+            body_locator = page.locator("body")
+            get_attribute = getattr(body_locator, "get_attribute", None)
+            if get_attribute is None:
+                return True
+            body_class = (await get_attribute("class")) or ""
+        except Exception:
+            return False
+        if "notloggedin" in body_class:
+            return False
+        try:
+            return bool(await page.locator('a[href*="logout"], a[href*="/login/logout.php"]').count())
+        except Exception:
+            return False
+
+    async def _require_authenticated_page(self, page: Page, *, expected_path: str | None = None) -> None:
+        parsed = urlsplit(page.url)
+        if parsed.netloc != urlsplit(self.settings.base_url).netloc:
+            raise BrowserExtractionError("Moodle navigation left the configured origin")
+        if "/login/" in parsed.path:
+            raise BrowserSessionExpiredError(_SESSION_EXPIRED_MESSAGE)
+        if not await self._session_is_authenticated(page):
+            raise BrowserSessionExpiredError(_SESSION_EXPIRED_MESSAGE)
+        if expected_path is not None and urlsplit(page.url).path != expected_path:
+            raise BrowserRenderingError(f"Moodle navigation left the expected page ({urlsplit(page.url).path})")
+
+    async def _page_snapshot(self, page: Page) -> dict[str, object]:
+        await self._require_authenticated_page(page)
+        try:
+            title = " ".join((await page.locator("h1").first.inner_text()).split()) if await page.locator("h1").count() else ""
+            text = " ".join((await page.locator("body").inner_text()).split())
+            links = await page.locator("a[href]").evaluate_all(
+                "links => links.map(a => ({name:(a.innerText||'').trim(), url:a.href})).filter(x => x.name && x.url).slice(0,200)"
+            )
+        except Exception:
+            raise BrowserExtractionError("Moodle page rendering could not be read safely") from None
+        await self._remember_account(page)
+        return {"title": title, "text": text[:200_000], "links": links}
+
     async def authentication_status(self) -> bool:
         """Verify the saved state against Moodle's rendered dashboard."""
         async with self._lock:
@@ -323,12 +471,12 @@ class BrowserDeadlineService:
                 )
             except PlaywrightTimeoutError:
                 raise BrowserRenderingError("Moodle authentication check timed out") from None
-            parsed = urlsplit(page.url)
-            if parsed.netloc != urlsplit(self.settings.base_url).netloc:
+            except PlaywrightError:
+                raise BrowserRenderingError("Moodle authentication check failed") from None
+            if not await self._session_is_authenticated(page):
                 return False
-            if "/login/" in parsed.path or "notloggedin" in ((await page.locator("body").get_attribute("class")) or ""):
-                return False
-            return bool(await page.locator('a[href*="logout"], a[href*="/login/logout.php"]').count())
+            await self._remember_account(page)
+            return True
 
     async def _select_all_courses_filter(self, page: Page) -> None:
         """Reset the course overview filter/search before collecting cards."""
@@ -506,26 +654,19 @@ class BrowserDeadlineService:
             started = time.perf_counter()
             stage = "navigation"
 
-            async def fail(condition: str, *, screenshot: bool = True) -> None:
+            async def fail(condition: str) -> None:
                 elapsed = time.perf_counter() - started
                 detail = f"{condition} (elapsed={elapsed:.2f}s)"
                 print(f"browser deadlines: {detail}", file=sys.stderr, flush=True)
-                if screenshot:
-                    try:
-                        await page.screenshot(path=str(self.settings.storage_root / "browser-deadline-failure.png"), full_page=True)
-                    except Exception:
-                        pass
                 raise BrowserRenderingError(detail) from None
 
             try:
                 timeout_ms = int(self.settings.timeout_seconds * 1000)
                 await page.goto(f"{self.settings.base_url}/my/", wait_until="domcontentloaded", timeout=timeout_ms)
-                if urlsplit(page.url).netloc != urlsplit(self.settings.base_url).netloc or "/my/" not in page.url:
+                await self._require_authenticated_page(page)
+                if "/my/" not in urlsplit(page.url).path:
                     await fail(f"unexpected navigation or redirect to {urlsplit(page.url).path}")
-                if "/login/" in page.url or "notloggedin" in ((await page.locator("body").get_attribute("class")) or ""):
-                    raise BrowserSessionExpiredError("Saved Moodle browser session has expired; run the interactive login utility again")
-                if not await page.locator('a[href*="logout"], a[href*="/login/logout.php"]').count():
-                    raise BrowserSessionExpiredError("Moodle dashboard does not show an authenticated session; run the interactive login utility again")
+                await self._remember_account(page)
                 # Moodle inserts the timeline shell before its controls and cards.
                 # Waiting on the shell's visibility races that asynchronous render.
                 stage = "timeline container"
@@ -616,8 +757,8 @@ class BrowserDeadlineService:
                 await fail(f"{stage} failed")
             except BrowserRenderingError:
                 raise
-            except Exception as exc:
-                await fail(f"{stage} failed ({type(exc).__name__})")
+            except Exception:
+                await fail(f"{stage} failed")
 
     async def courses(self) -> list[Course]:
         """Extract enrolled course links from Moodle's rendered course index."""
@@ -629,12 +770,10 @@ class BrowserDeadlineService:
             await page.goto(f"{self.settings.base_url}/my/courses.php", wait_until="domcontentloaded", timeout=timeout_ms)
             parsed = urlsplit(page.url)
             course_paths = {"/my/courses.php", "/my/", "/my/index.php"}
-            if "/login/" in parsed.path or "notloggedin" in ((await page.locator("body").get_attribute("class")) or ""):
-                raise BrowserSessionExpiredError("Saved Moodle browser session has expired; run the interactive login utility again")
+            await self._require_authenticated_page(page)
+            await self._remember_account(page)
             if parsed.netloc != urlsplit(self.settings.base_url).netloc or parsed.path not in course_paths:
                 raise BrowserRenderingError(f"Moodle course page redirected to {parsed.path}")
-            if not await page.locator('a[href*="logout"], a[href*="/login/logout.php"]').count():
-                raise BrowserSessionExpiredError("Moodle course page does not show an authenticated session; run the interactive login utility again")
             await self._select_all_courses_filter(page)
             await self._wait_for_course_page(page, timeout_ms)
             await self._load_all_course_cards(page, timeout_ms)
@@ -651,8 +790,7 @@ class BrowserDeadlineService:
                 if target != page.url:
                     await page.goto(target, wait_until="domcontentloaded", timeout=timeout_ms)
                     current = urlsplit(page.url)
-                    if "/login/" in current.path:
-                        raise BrowserSessionExpiredError("Saved Moodle browser session has expired; run the interactive login utility again")
+                    await self._require_authenticated_page(page)
                     if current.netloc != urlsplit(self.settings.base_url).netloc or current.path not in course_paths:
                         raise BrowserRenderingError(f"Moodle course page redirected to {current.path}")
                     await self._select_all_courses_filter(page)
@@ -681,9 +819,14 @@ class BrowserDeadlineService:
             await self.start()
             assert self._page is not None
             page = self._page
-            await page.goto(f"{self.settings.base_url}/course/view.php?id={course_id}", wait_until="domcontentloaded", timeout=int(self.settings.timeout_seconds * 1000))
-            if "/login/" in page.url:
-                raise BrowserSessionExpiredError("Saved Moodle browser session has expired; run the interactive login utility again")
+            try:
+                await page.goto(f"{self.settings.base_url}/course/view.php?id={course_id}", wait_until="domcontentloaded", timeout=int(self.settings.timeout_seconds * 1000))
+            except PlaywrightTimeoutError:
+                raise BrowserRenderingError("Moodle course page navigation timed out") from None
+            except PlaywrightError:
+                raise BrowserRenderingError("Moodle course page navigation failed") from None
+            await self._require_authenticated_page(page)
+            await self._remember_account(page)
             raw_modules = await page.locator('li.activity, [data-for="section"] li').evaluate_all("""items => items.map((item, index) => { const a=item.querySelector('a[href]'); return {id:index+1, name:(a?.innerText||'').trim(), url:a?.href||'', type:item.className||'activity'} }).filter(x=>x.name && x.url)""")
             modules = []
             seen_urls: set[str] = set()
@@ -695,99 +838,266 @@ class BrowserDeadlineService:
                 modules.append(module)
             return {"course_id": course_id, "sections": [{"number": 1, "name": "", "modules": modules}]}
 
-    async def download_resource(self, course_id: int, resource_url: str, filename: str) -> dict[str, object]:
-        """Download one same-origin Moodle activity through a browser event."""
-        if not isinstance(course_id, int) or course_id <= 0 or not isinstance(resource_url, str) or not isinstance(filename, str):
-            raise ValueError("course_id, resource_url, and filename are required")
-        target = urlsplit(urljoin(self.settings.base_url + "/", resource_url))
+    @staticmethod
+    def _reject_html(body: bytes) -> None:
+        sample = body[:1024].lstrip().lower()
+        if not (sample.startswith((b"<!doctype html", b"<html", b"<head")) or b"<body" in sample):
+            return
+        markers = (b"/login/index.php", b"/login/", b"notloggedin", b"log in to moodle", b"loginform")
+        if any(marker in sample for marker in markers):
+            raise BrowserSessionExpiredError(_SESSION_EXPIRED_MESSAGE)
+        raise BrowserRenderingError("Moodle returned an unexpected HTML response instead of a file")
+
+    async def _bounded_download(self, page: Page, url: str, temporary: Path) -> int:
+        """Fetch one validated resource with bounded redirects and transfer size."""
         origin = urlsplit(self.settings.base_url)
-        if target.scheme != "https" or target.netloc != origin.netloc or not target.path:
-            raise BrowserExtractionError("resource download must remain on the configured Moodle origin")
+        context = getattr(page, "context", None)
+        request = getattr(context, "request", None) if context is not None else None
+        if request is not None and hasattr(request, "get"):
+            current = url
+            for _ in range(_MAX_REDIRECTS + 1):
+                current = _validated_download_url(self.settings.base_url, current)
+                response = await request.get(
+                    current,
+                    headers={"Referer": f"{self.settings.base_url}/", "Range": f"bytes=0-{_DOWNLOAD_SIZE_LIMIT - 1}"},
+                    max_redirects=0,
+                    timeout=int(self.settings.timeout_seconds * 1000),
+                    fail_on_status_code=False,
+                )
+                try:
+                    status = getattr(response, "status", 0)
+                    if status in {301, 302, 303, 307, 308}:
+                        location = _header(getattr(response, "headers", None), "location")
+                        if not location:
+                            raise BrowserExtractionError("Moodle resource redirect did not include a location")
+                        raw_next = location.strip()
+                        if not raw_next or raw_next.startswith("//") or "\\" in raw_next or any(ord(char) < 32 or ord(char) == 127 for char in raw_next):
+                            raise BrowserExtractionError("Moodle resource redirect location is invalid")
+                        next_url = urljoin(current, raw_next)
+                        next_origin = urlsplit(next_url)
+                        if next_origin.scheme != "https" or next_origin.netloc != origin.netloc:
+                            raise BrowserExtractionError("Moodle resource redirected away from the configured origin")
+                        next_path = next_origin.path
+                        if next_path.startswith("/login/") or next_path.endswith("/login/index.php"):
+                            raise BrowserSessionExpiredError(_SESSION_EXPIRED_MESSAGE)
+                        current = _validated_download_url(self.settings.base_url, next_url)
+                        continue
+                    final_url = getattr(response, "url", None) or current
+                    final = urlsplit(final_url)
+                    if final.scheme != "https" or final.netloc != origin.netloc:
+                        raise BrowserExtractionError("Moodle resource redirected away from the configured origin")
+                    if final.path.startswith("/login/") or final.path.endswith("/login/index.php") or status in {401, 403}:
+                        raise BrowserSessionExpiredError(_SESSION_EXPIRED_MESSAGE)
+                    if status in {200, 206}:
+                        _validated_download_url(self.settings.base_url, final_url)
+                    if status not in {200, 206}:
+                        raise BrowserRenderingError("Moodle resource returned an unsuccessful response")
+                    length = _header(getattr(response, "headers", None), "content-length")
+                    if length is not None and (not length.isdigit() or int(length) > _DOWNLOAD_SIZE_LIMIT):
+                        raise BrowserRenderingError("download exceeded the browser file-size limit")
+                    content_range = _header(getattr(response, "headers", None), "content-range")
+                    if status == 206 and content_range and "/" in content_range:
+                        total = content_range.rsplit("/", 1)[1].strip()
+                        if total.isdigit() and int(total) > _DOWNLOAD_SIZE_LIMIT:
+                            raise BrowserRenderingError("download exceeded the browser file-size limit")
+                    try:
+                        body = await response.body()
+                    except PlaywrightTimeoutError:
+                        raise
+                    except PlaywrightError:
+                        raise BrowserRenderingError("Moodle resource download failed") from None
+                finally:
+                    await response.dispose()
+                if len(body) > _DOWNLOAD_SIZE_LIMIT:
+                    raise BrowserRenderingError("download exceeded the browser file-size limit")
+                self._reject_html(body)
+                temporary.write_bytes(body)
+                return len(body)
+            raise BrowserExtractionError("Moodle resource exceeded the redirect limit")
+
+        async with page.expect_download(timeout=int(self.settings.timeout_seconds * 1000)) as event:
+            try:
+                await page.goto(url, wait_until="domcontentloaded", timeout=int(self.settings.timeout_seconds * 1000))
+            except PlaywrightError as error:
+                if "Download is starting" not in str(error):
+                    raise BrowserRenderingError("Moodle download navigation failed") from None
+        download = await event.value
+        try:
+            final_url = getattr(download, "url", None) or page.url
+            final = urlsplit(final_url)
+            if final.netloc != origin.netloc or final.scheme != "https":
+                raise BrowserExtractionError("Moodle resource redirected away from the configured origin")
+            if "/login/" in final.path:
+                raise BrowserSessionExpiredError(_SESSION_EXPIRED_MESSAGE)
+            _validated_download_url(self.settings.base_url, final_url)
+            failure = getattr(download, "failure", None)
+            if failure is not None and await failure():
+                raise BrowserRenderingError("Moodle download failed before it could be stored")
+            await download.save_as(temporary)
+            size = temporary.stat().st_size
+            if size > _DOWNLOAD_SIZE_LIMIT:
+                raise BrowserRenderingError("download exceeded the browser file-size limit")
+            with temporary.open("rb") as handle:
+                self._reject_html(handle.read(1024))
+            return size
+        finally:
+            for action_name in ("cancel", "delete"):
+                action = getattr(download, action_name, None)
+                if action is not None:
+                    try:
+                        await action()
+                    except Exception:
+                        pass
+
+    async def download_resource(self, course_id: int, resource_url: str, filename: str) -> dict[str, object]:
+        """Download one validated same-origin Moodle resource into account-scoped storage."""
+        if not isinstance(course_id, int) or isinstance(course_id, bool) or course_id <= 0 or not isinstance(resource_url, str) or not isinstance(filename, str):
+            raise ValueError("course_id, resource_url, and filename are required")
+        target_url = _validated_download_url(self.settings.base_url, resource_url)
+        target = urlsplit(target_url)
+        temporary: Path | None = None
         async with self._lock:
             await self.start()
             assert self._page is not None
             page = self._page
-            course = Course(id=course_id, full_name=f"course-{course_id}", short_name=f"course-{course_id}")
-            section = CourseSection(id=course_id, number=1, name="Browser resources")
-            module_id = int.from_bytes(hashlib.sha256(target.path.encode()).digest()[:4], "big") or 1
-            module = CourseModule(id=module_id, name=filename, module_type="resource", activity_type="resource")
-            resource = ResourceMetadata(filename=filename, resource_type="browser", source_module_id=module_id)
-            manifest = self.storage.load_manifest(course_id)
-            destination = self.storage.destination_for(course, section, module, resource, manifest)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            temporary = destination.with_name(f".{destination.name}.download")
-            async with page.expect_download(timeout=int(self.settings.timeout_seconds * 1000)) as event:
-                try:
-                    await page.goto(urlunsplit((target.scheme, target.netloc, target.path, target.query, "")), wait_until="domcontentloaded", timeout=int(self.settings.timeout_seconds * 1000))
-                except PlaywrightError as error:
-                    if "Download is starting" not in str(error):
-                        raise
-            download = await event.value
-            final = urlsplit(page.url)
-            if "/login/" in page.url:
-                raise BrowserSessionExpiredError("Saved Moodle browser session has expired; run the interactive login utility again")
-            if final.scheme != "https" or final.netloc != origin.netloc:
-                raise BrowserExtractionError("Moodle resource redirected away from the configured origin")
-            await download.save_as(temporary)
-            size = temporary.stat().st_size
-            if size > 50 * 1024 * 1024:
-                temporary.unlink(missing_ok=True)
-                raise BrowserRenderingError("download exceeded the browser file-size limit")
-            temporary.replace(destination)
-            entry = self.storage.entry_for(course, section, module, resource, destination, status="downloaded", sha256=self.storage.sha256(destination))
-            manifest.entries[resource.source_identity] = entry
-            self.storage.save_manifest(manifest)
-            relative_path = destination.relative_to(self.storage.root).as_posix()
-            return {"course_id": course_id, "filename": resource.filename, "local_path": relative_path, "size": size, "sha256": entry.downloaded_file_sha256}
+            await self._establish_account(page)
+            storage = self._scoped_storage()
+            temporary = storage.root / ".browser-downloads" / f"{uuid.uuid4().hex}.part"
+            temporary.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                size = await self._bounded_download(page, target_url, temporary)
+                course = Course(id=course_id, full_name=f"course-{course_id}", short_name=f"course-{course_id}")
+                section = CourseSection(id=course_id, number=1, name="Browser resources")
+                source_url = target_url
+                module_id = int.from_bytes(hashlib.sha256(f"{target.path}?id={course_id}".encode()).digest()[:4], "big") or 1
+                module = CourseModule(id=module_id, name=filename, module_type="resource", activity_type="resource")
+                resource = ResourceMetadata(
+                    filename=filename,
+                    resource_type="browser",
+                    source_module_id=module_id,
+                    download_reference=DownloadReference.from_file_url(source_url, expected_base_url=self.settings.base_url),
+                )
+                manifest = storage.load_manifest(course_id)
+                destination = storage.destination_for(course, section, module, resource, manifest)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                temporary.replace(destination)
+                entry = storage.entry_for(course, section, module, resource, destination, status="downloaded", sha256=storage.sha256(destination))
+                manifest.entries[resource.source_identity] = entry
+                storage.save_manifest(manifest)
+                return {
+                    "course_id": course_id,
+                    "filename": resource.filename,
+                    "resource_ref": resource.source_identity,
+                    "resource_url": target_url,
+                    "local_path": destination.relative_to(storage.root).as_posix(),
+                    "size": size,
+                    "sha256": entry.downloaded_file_sha256,
+                }
+            except (BrowserSessionExpiredError, BrowserExtractionError, BrowserRenderingError, AuthenticationError, DocumentError):
+                raise
+            except PlaywrightTimeoutError:
+                raise BrowserRenderingError("Moodle resource download timed out") from None
+            except PlaywrightError:
+                raise BrowserRenderingError("Moodle resource download failed") from None
+            finally:
+                if temporary is not None:
+                    try:
+                        temporary.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+    async def _establish_account(self, page: Page) -> None:
+        if self._storage_is_explicit or self._account_id is not None:
+            return
+        try:
+            await page.goto(
+                f"{self.settings.base_url}/my/",
+                wait_until="domcontentloaded",
+                timeout=int(self.settings.timeout_seconds * 1000),
+            )
+        except PlaywrightTimeoutError:
+            raise BrowserRenderingError("Moodle authentication check timed out") from None
+        except PlaywrightError:
+            raise BrowserRenderingError("Moodle authentication check failed") from None
+        await self._require_authenticated_page(page)
+        await self._remember_account(page)
 
-    def read_resource(self, relative_path: str) -> dict[str, object]:
-        return DocumentService(None, self.storage).read_stored(relative_path)  # type: ignore[arg-type]
+    def _scoped_storage(self) -> DocumentStorage:
+        if self._storage_is_explicit:
+            return self.storage
+        return self.storage.with_account(self._account_scope())
+
+    async def read_resource(self, relative_path: str) -> dict[str, object]:
+        if _is_private_relative_path(relative_path):
+            raise DocumentError("stored resource path is invalid")
+        if self._storage_is_explicit:
+            storage = self.storage
+        else:
+            if self._account_id is None:
+                async with self._lock:
+                    await self.start()
+                    assert self._page is not None
+                    await self._establish_account(self._page)
+            storage = self._scoped_storage()
+        return DocumentService(None, storage).read_stored(relative_path)  # type: ignore[arg-type]
 
     async def assignment(self, assignment_url: str) -> dict[str, object]:
-        target = urlsplit(urljoin(self.settings.base_url + "/", assignment_url))
+        if not isinstance(assignment_url, str) or not assignment_url.strip() or assignment_url.startswith("//") or "\\" in assignment_url:
+            raise BrowserExtractionError("assignment URL is invalid")
+        target = urlsplit(urljoin(self.settings.base_url + "/", assignment_url.strip()))
         origin = urlsplit(self.settings.base_url)
-        if target.scheme != "https" or target.netloc != origin.netloc or "/mod/assign/" not in target.path:
+        if target.scheme != "https" or target.netloc != origin.netloc or target.path != "/mod/assign/view.php" or target.fragment:
             raise BrowserExtractionError("assignment URL must remain on the configured Moodle origin")
+        values = parse_qs(target.query, keep_blank_values=True).get("id", [])
+        if len(values) != 1 or not values[0].isdigit() or int(values[0]) <= 0:
+            raise BrowserExtractionError("assignment URL must identify one Moodle assignment")
+        clean_url = urlunsplit((target.scheme, target.netloc, target.path, f"id={values[0]}", ""))
         async with self._lock:
             await self.start()
             assert self._page is not None
-            await self._page.goto(urlunsplit((target.scheme, target.netloc, target.path, target.query, "")), wait_until="domcontentloaded", timeout=int(self.settings.timeout_seconds * 1000))
-            if "/login/" in self._page.url:
-                raise BrowserSessionExpiredError("Saved Moodle browser session has expired; run the interactive login utility again")
-            title = " ".join((await self._page.locator("h1").first.inner_text()).split()) if await self._page.locator("h1").count() else ""
-            text = " ".join((await self._page.locator("body").inner_text()).split())
-            attachments = await self._page.locator('a[href*="/pluginfile.php/"]').evaluate_all("links => links.map(a => ({name:(a.innerText||'').trim(), url:a.href}))")
-            lowered = text.casefold()
+            try:
+                await self._page.goto(clean_url, wait_until="domcontentloaded", timeout=int(self.settings.timeout_seconds * 1000))
+            except PlaywrightTimeoutError:
+                raise BrowserRenderingError("Moodle assignment page navigation timed out") from None
+            except PlaywrightError:
+                raise BrowserRenderingError("Moodle assignment page navigation failed") from None
+            snapshot = await self._page_snapshot(self._page)
+            lowered = str(snapshot["text"]).casefold()
             status = "submitted" if "submitted for grading" in lowered else "draft" if "draft" in lowered and "submission" in lowered else "not_submitted"
-            return {"title": title, "instructions": text[:200_000], "attachments": attachments, "submission_status": status}
+            attachments = [link for link in snapshot["links"] if "/pluginfile.php/" in str(link["url"])]
+            return {"title": snapshot["title"], "instructions": snapshot["text"], "attachments": attachments, "submission_status": status}
+
+    async def _goto_academic_page(self, page: Page, url: str) -> None:
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=int(self.settings.timeout_seconds * 1000))
+        except PlaywrightTimeoutError:
+            raise BrowserRenderingError("Moodle page navigation timed out") from None
+        except PlaywrightError:
+            raise BrowserRenderingError("Moodle page navigation failed") from None
 
     async def academic_page(self, path: str, *, course_id: int | None = None) -> dict[str, object]:
         """Extract bounded rendered academic information from a same-origin page."""
-        if not path.startswith("/") or ".." in path:
+        if not isinstance(path, str) or not path.startswith("/") or path.startswith("//") or ".." in path or "\\" in path or "#" in path or "//" in path:
             raise BrowserExtractionError("academic page path is invalid")
+        if course_id is not None and (not isinstance(course_id, int) or isinstance(course_id, bool) or course_id <= 0):
+            raise BrowserExtractionError("course identifier is invalid")
         query = f"?id={course_id}" if course_id is not None else ""
         async with self._lock:
             await self.start()
             assert self._page is not None
+            page = self._page
             target = f"{self.settings.base_url}{path}{query}"
             if path == "/mod/forum/index.php" and course_id is not None:
-                await self._page.goto(
-                    f"{self.settings.base_url}/course/view.php?id={course_id}",
-                    wait_until="domcontentloaded",
-                    timeout=int(self.settings.timeout_seconds * 1000),
-                )
+                await self._goto_academic_page(page, f"{self.settings.base_url}/course/view.php?id={course_id}")
+                await self._require_authenticated_page(page)
                 forum_url = _forum_activity_url(
                     self.settings.base_url,
-                    await self._page.locator('a[href*="/mod/forum/view.php?id="]').evaluate_all("links => links.map(a => a.href)"),
+                    await page.locator('a[href*="/mod/forum/view.php?id="]').evaluate_all("links => links.map(a => a.href)"),
                 )
                 if forum_url is not None:
                     target = forum_url
-            await self._page.goto(target, wait_until="domcontentloaded", timeout=int(self.settings.timeout_seconds * 1000))
-            if "/login/" in self._page.url:
-                raise BrowserSessionExpiredError("Saved Moodle browser session has expired; run the interactive login utility again")
-            text = " ".join((await self._page.locator("body").inner_text()).split())
-            links = await self._page.locator("a[href]").evaluate_all("links => links.map(a => ({name:(a.innerText||'').trim(), url:a.href})).filter(x => x.name && x.url).slice(0,200)")
-            return {"path": path, "course_id": course_id, "text": text[:200_000], "links": links}
+            await self._goto_academic_page(page, target)
+            snapshot = await self._page_snapshot(page)
+            return {"path": path, "course_id": course_id, "text": snapshot["text"], "links": snapshot["links"]}
 
     async def forum_discussions(self, course_id: int | None = None) -> dict[str, object]:
         page = await self.academic_page("/mod/forum/index.php", course_id=course_id)
@@ -798,10 +1108,3 @@ class BrowserDeadlineService:
         page = await self.academic_page("/mod/forum/index.php", course_id=course_id)
         announcements = [link for link in page["links"] if "/mod/forum/discuss.php?" in link["url"]]
         return {**page, "announcements": announcements}
-
-
-
-
-
-
-

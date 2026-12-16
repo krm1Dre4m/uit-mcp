@@ -18,7 +18,7 @@ uv run uit-mcp serve
 
 ## Verification and limitations
 
-Offline tests use synthetic Moodle responses and HTTPX mocks. The MCP stdio suite tests initialization, tool discovery/schemas, invocation, stdout framing, and shutdown. The registered browser server was live-checked against UIT: authentication, CS115 discovery, course contents, resource download metadata, deadlines, assignment pages, and forum routing returned rendered data. The registered process still needs refreshing after the PDF dependency change before live PDF text extraction can be rechecked. UIT policy and REST permissions remain unverified.
+Offline tests use synthetic Moodle responses and HTTPX mocks. The MCP stdio suite tests initialization, tool discovery/schemas, invocation, stdout framing, and shutdown. The registered browser server was live-checked against UIT: authentication, CS115 discovery, course contents, resource download metadata, deadlines, assignment pages, and forum routing returned rendered data. Registered PDF reading succeeded live; true MCP process-restart persistence remains unverified, and UIT REST permissions remain unverified.
 
 Local downloaded documents and JSON manifests are stored under `UIT_MCP_STORAGE_ROOT` (default `storage/`). Filenames are sanitized, downloads are size-limited and atomic, and the manifest supports unchanged-file detection. Codex registration commands are below. See `docs/ARCHITECTURE.md`, `docs/AUTHENTICATION.md`, and `docs/LOCAL-MOODLE.md` for details.
 

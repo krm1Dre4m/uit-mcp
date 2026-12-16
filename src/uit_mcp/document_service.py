@@ -64,41 +64,124 @@ class DocumentService:
         self.storage = storage
         self.concurrency = concurrency
 
+    _MAX_READ_CHARS = 200_000
+    _MAX_ARCHIVE_MEMBERS = 512
+    _MAX_ARCHIVE_MEMBER_BYTES = 20 * 1024 * 1024
+    _MAX_ARCHIVE_TOTAL_BYTES = 50 * 1024 * 1024
+    _MAX_XML_NODES = 200_000
+    _MAX_PDF_PAGES = 200
+
+    def _bounded_text(self, path: Path, limit: int) -> tuple[str, bool]:
+        # UTF-8 uses at most four bytes per code point; reading one extra byte detects truncation.
+        byte_limit = limit * 4 + 1
+        with path.open("rb") as handle:
+            raw = handle.read(byte_limit)
+        text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        return text[:limit], len(text) > limit or path.stat().st_size > len(raw)
+
+    def _bounded_office_text(self, path: Path, limit: int) -> tuple[str, bool]:
+        try:
+            with zipfile.ZipFile(path) as archive:
+                members = archive.infolist()
+                if len(members) > self._MAX_ARCHIVE_MEMBERS:
+                    raise DocumentError("stored office document contains too many archive members")
+                if any(member.flag_bits & 1 for member in members):
+                    raise DocumentError("encrypted office documents are unsupported")
+                total = 0
+                for member in members:
+                    if member.file_size > self._MAX_ARCHIVE_MEMBER_BYTES:
+                        raise DocumentError("stored office document member exceeds the processing size limit")
+                    total += member.file_size
+                    if total > self._MAX_ARCHIVE_TOTAL_BYTES:
+                        raise DocumentError("stored office document exceeds the uncompressed processing limit")
+                names = [
+                    name for name in archive.namelist()
+                    if name.endswith(".xml") and ("document" in name or "slide" in name)
+                ]
+                chunks: list[str] = []
+                size = 0
+                nodes = 0
+                for name in names:
+                    raw = archive.read(name)
+                    if b"<!doctype" in raw[:4096].lower() or b"<!entity" in raw[:4096].lower():
+                        raise DocumentError("stored office document contains unsupported XML declarations")
+                    root = ET.fromstring(raw)
+                    for item in root.iter():
+                        nodes += 1
+                        if nodes > self._MAX_XML_NODES:
+                            raise DocumentError("stored office document exceeds the XML node processing limit")
+                        if item.text:
+                            chunks.append(item.text)
+                            size += len(item.text) + 1
+                            if size > limit:
+                                return "\n".join(chunks)[:limit], True
+                text = "\n".join(chunks)
+                return text[:limit], len(text) > limit
+        except DocumentError:
+            raise
+        except (zipfile.BadZipFile, zipfile.LargeZipFile, KeyError, RuntimeError, OSError, ET.ParseError):
+            raise DocumentError("office document text extraction failed") from None
+
+    def _bounded_pdf_text(self, path: Path, limit: int) -> tuple[str, bool]:
+        try:
+            from pypdf import PdfReader
+        except ImportError:
+            raise DocumentError("PDF text extraction requires the optional pypdf dependency") from None
+        try:
+            reader = PdfReader(str(path))
+            total_pages = len(reader.pages)
+            pages = min(total_pages, self._MAX_PDF_PAGES)
+            chunks: list[str] = []
+            size = 0
+            for index in range(pages):
+                extracted = reader.pages[index].extract_text() or ""
+                chunks.append(extracted)
+                size += len(extracted) + 1
+                if size > limit:
+                    return "\n".join(chunks)[:limit], True
+            text = "\n".join(chunks)
+            return text[:limit], total_pages > pages or len(text) > limit
+        except Exception:
+            raise DocumentError("PDF text extraction failed") from None
+
     def read_stored(self, relative_path: str, *, max_chars: int = 200_000) -> dict[str, object]:
         """Read bounded text from a previously stored document."""
-        if not isinstance(relative_path, str) or not relative_path or "\\" in relative_path:
+        if (
+            not isinstance(relative_path, str)
+            or not relative_path
+            or relative_path.startswith(("/", "\\"))
+            or "\\" in relative_path
+            or ":" in relative_path
+            or any(part in {"", ".", ".."} for part in relative_path.split("/"))
+        ):
             raise DocumentError("stored resource path is invalid")
-        path = (self.storage.root / relative_path).resolve()
+        root = self.storage.root.resolve()
+        path = (root / relative_path).resolve()
         try:
-            path.relative_to(self.storage.root.resolve())
+            path.relative_to(root)
         except ValueError:
             raise DocumentError("stored resource path escaped storage root") from None
         if not path.is_file():
             raise DocumentError("stored resource was not found")
         if path.stat().st_size > 50 * 1024 * 1024:
             raise DocumentError("stored resource exceeds the reading size limit")
+        limit = max_chars if isinstance(max_chars, int) and not isinstance(max_chars, bool) and max_chars > 0 else self._MAX_READ_CHARS
+        limit = min(limit, self._MAX_READ_CHARS)
         suffix = path.suffix.casefold()
-        if suffix in {".txt", ".md", ".csv", ".json", ".xml", ".html", ".log"}:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        elif suffix in {".docx", ".pptx"}:
-            with zipfile.ZipFile(path) as archive:
-                names = [name for name in archive.namelist() if name.endswith(".xml") and ("document" in name or "slide" in name)]
-                chunks: list[str] = []
-                for name in names:
-                    root = ET.fromstring(archive.read(name))
-                    chunks.extend(item.text for item in root.iter() if item.text)
-                text = "\n".join(chunks)
-        elif suffix == ".pdf":
-            try:
-                from pypdf import PdfReader
-                text = "\n".join(page.extract_text() or "" for page in PdfReader(str(path)).pages)
-            except ImportError:
-                raise DocumentError("PDF text extraction requires the optional pypdf dependency") from None
-            except Exception:
-                raise DocumentError("PDF text extraction failed") from None
-        else:
-            raise DocumentError(f"text extraction is unsupported for {suffix or 'this file type'}")
-        return {"path": relative_path, "mime_type": suffix, "text": text[:max_chars], "truncated": len(text) > max_chars}
+        try:
+            if suffix in {".txt", ".md", ".csv", ".json", ".xml", ".html", ".log"}:
+                text, truncated = self._bounded_text(path, limit)
+            elif suffix in {".docx", ".pptx"}:
+                text, truncated = self._bounded_office_text(path, limit)
+            elif suffix == ".pdf":
+                text, truncated = self._bounded_pdf_text(path, limit)
+            else:
+                raise DocumentError(f"text extraction is unsupported for {suffix or 'this file type'}")
+        except DocumentError:
+            raise
+        except OSError:
+            raise DocumentError("stored resource could not be read") from None
+        return {"path": relative_path, "mime_type": suffix, "text": text, "truncated": truncated}
 
     async def download_resource(
         self,

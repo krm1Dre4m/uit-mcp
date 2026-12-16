@@ -70,12 +70,25 @@ class DocumentManifest(BaseModel):
 class DocumentStorage:
     """Manage deterministic course paths and one JSON manifest per course."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, account_id: str | None = None) -> None:
         self.root = root.expanduser().resolve()
+        if account_id is not None:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", account_id):
+                raise StorageError("account storage identifier is invalid")
+            self.root = self.root / "accounts" / account_id
+        self.account_id = account_id
         self.courses_root = self.root / "courses"
         self.manifests_root = self.root / "manifests"
         self.courses_root.mkdir(parents=True, exist_ok=True)
         self.manifests_root.mkdir(parents=True, exist_ok=True)
+
+    def with_account(self, account_id: str) -> "DocumentStorage":
+        """Return an isolated storage view for one authenticated Moodle account."""
+        if self.account_id is not None:
+            if self.account_id != account_id:
+                raise StorageError("stored documents belong to a different account scope")
+            return self
+        return DocumentStorage(self.root, account_id=account_id)
 
     def manifest_path(self, course_id: int) -> Path:
         if not isinstance(course_id, int) or isinstance(course_id, bool) or course_id <= 0:

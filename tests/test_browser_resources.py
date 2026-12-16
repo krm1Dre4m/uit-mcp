@@ -9,6 +9,7 @@ from uit_mcp.browser_deadlines import BrowserDeadlineService, BrowserExtractionE
 from uit_mcp.config import Settings
 from uit_mcp.document_storage import DocumentStorage
 from uit_mcp.document_service import DocumentService
+from uit_mcp.errors import DocumentError
 
 
 class _Download:
@@ -92,16 +93,16 @@ async def test_browser_download_identifier_reads_and_survives_service_restart(tm
     result = await service.download_resource(7, "/pluginfile.php/7/lecture.txt", "lecture.txt")
     identifier = result["local_path"]
     assert identifier == "courses/course-7/Browser resources/lecture.txt/lecture.txt"
-    assert service.read_resource(identifier)["text"] == "lecture notes: linear regression and regularization"
+    assert (await service.read_resource(identifier))["text"] == "lecture notes: linear regression and regularization"
 
     restarted = BrowserDeadlineService(
         Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
         page=_Page(),
         storage=DocumentStorage(tmp_path),
     )
-    assert restarted.read_resource(identifier)["text"] == "lecture notes: linear regression and regularization"
-    with pytest.raises(Exception):
-        restarted.read_resource(str(tmp_path / identifier))
+    assert (await restarted.read_resource(identifier))["text"] == "lecture notes: linear regression and regularization"
+    with pytest.raises(DocumentError):
+        await restarted.read_resource(str(tmp_path / identifier))
 
 
 @pytest.mark.asyncio
@@ -144,7 +145,11 @@ async def test_browser_download_rejects_external_urls_and_redirects(tmp_path: Pa
 @pytest.mark.asyncio
 async def test_browser_download_handles_expired_session_and_size_limit(tmp_path: Path) -> None:
     page = _Page(b"x" * (50 * 1024 * 1024 + 1))
-    service = BrowserDeadlineService(Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path), page=page)
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        page=page,
+        storage=DocumentStorage(tmp_path),
+    )
     with pytest.raises(BrowserRenderingError):
         await service.download_resource(7, "/pluginfile.php/7/a.pdf", "a.pdf")
     page = _Page()
@@ -154,7 +159,11 @@ async def test_browser_download_handles_expired_session_and_size_limit(tmp_path:
         await original(*args, **kwargs)
         page.url = "https://courses.example.test/login/index.php"
     page.goto = login  # type: ignore[method-assign]
-    service = BrowserDeadlineService(Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path), page=page)
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        page=page,
+        storage=DocumentStorage(tmp_path),
+    )
     with pytest.raises(BrowserSessionExpiredError):
         await service.download_resource(7, "/pluginfile.php/7/a.pdf", "a.pdf")
 
