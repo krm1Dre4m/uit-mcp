@@ -54,6 +54,20 @@ class _DownloadStartingPage(_Page):
         raise PlaywrightError("Download is starting")
 
 
+class _ModuleLocator:
+    async def evaluate_all(self, _script: str) -> list[dict[str, object]]:
+        return [
+            {"id": 1, "name": "Linear Regression ", "url": "https://courses.example.test/mod/resource/view.php?id=24443", "type": "activity resource"},
+            {"id": 2, "name": "Linear Regression", "url": "https://courses.example.test/mod/resource/view.php?id=24443", "type": "activity"},
+            {"id": 3, "name": "Seminar slides", "url": "https://courses.example.test/mod/resource/view.php?id=24444", "type": "activity resource"},
+        ]
+
+
+class _CourseContentsPage(_Page):
+    def locator(self, _selector: str) -> _ModuleLocator:
+        return _ModuleLocator()
+
+
 @pytest.mark.asyncio
 async def test_browser_download_uses_storage_manifest_and_sanitizes_name(tmp_path: Path) -> None:
     service = BrowserDeadlineService(
@@ -66,6 +80,20 @@ async def test_browser_download_uses_storage_manifest_and_sanitizes_name(tmp_pat
     assert path.is_file() and path.is_relative_to(tmp_path)
     assert ".." not in path.name and ":" not in path.name
     assert DocumentStorage(tmp_path).load_manifest(7).entries
+
+
+@pytest.mark.asyncio
+async def test_browser_course_contents_deduplicates_same_resource_url(tmp_path: Path) -> None:
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        page=_CourseContentsPage(),
+    )
+    result = await service.course_contents(1073)
+    modules = result["sections"][0]["modules"]  # type: ignore[index]
+    assert [module["url"] for module in modules] == [
+        "https://courses.example.test/mod/resource/view.php?id=24443",
+        "https://courses.example.test/mod/resource/view.php?id=24444",
+    ]
 
 
 @pytest.mark.asyncio

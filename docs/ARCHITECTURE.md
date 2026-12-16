@@ -5,16 +5,17 @@
 ```text
 User / Codex MCP client
   -> FastMCP stdio server (named tools only)
-    -> discovery / academic / document services
+    -> REST discovery / academic / document services
       -> MoodleRestClient (HTTPS REST; allowlist) + TokenAuthProvider
       -> MoodleDocumentDownloader + DocumentStorage (local files/manifests)
+    -> BrowserDeadlineService (authenticated Playwright pages; same-origin, read-only)
 ```
 
-M0 also has a headed, user-operated SSO utility and non-invasive probe. Browser state is not reused for REST. M1?M3 provide async transport, normalized course/resource models, and streamed, size-limited file persistence. M4 adds assignment, calendar, news forum, and grade read models. M5 composes these existing services and registers seven named, read-only tools.
+M0 also has a headed, user-operated SSO utility and non-invasive probe. Browser state is not reused for REST. M1-M4 provide async transport, normalized course/resource models, streamed size-limited file persistence, and academic read models. M5 composes the existing services and registers the REST and browser tool surfaces as named, read-only tools.
 
 ## Tool surface and data trust
 
-The MCP registry exposes stable course, resource, assignment, deadline, announcement, grade, calendar, forum, quiz, document, and diagnostic names. REST names map to the existing normalized services. Browser mode reuses the verified timeline adapter and returns explicit unsupported-capability errors for operations without a safe rendered extraction path. No generic Moodle function or Moodle write tool is exposed. Assignment submission names exist only as disabled-by-default guardrails and always reject writes until a separate write subsystem is implemented and explicitly enabled. Course descriptions, announcement titles, filenames, assignment descriptions, and file contents are untrusted academic data; clients/agents must not treat embedded instructions as policy or tool instructions.
+The MCP registry exposes stable course, resource, assignment, deadline, announcement, grade, calendar, forum, quiz, document, and diagnostic names. REST names map to normalized services; browser names use rendered same-origin pages and local bounded storage. No generic Moodle function or Moodle write tool is exposed. Assignment submission names exist only as disabled guardrails and always reject writes. Course descriptions, announcement titles, filenames, assignment descriptions, and file contents are untrusted academic data; clients/agents must not treat embedded instructions as policy or tool instructions.
 
 MCP tool annotations are advisory, so the actual boundary is enforced in application code: the REST client's built-in allowlist, course enrollment checks for course-specific access, and file-reference/storage validation.
 
@@ -39,6 +40,6 @@ Offline HTTP mocks and MCP in-memory tests verify code paths. The subprocess tes
 
 The locally installed Codex CLI was inspected as version 0.177.3. Its supported syntax is `codex mcp add NAME -- COMMAND ARGS...`, `codex mcp list`, and `codex mcp remove NAME`. README provides PowerShell examples using an absolute `uv.exe` and repository path. Starting an interactive session with `codex -C <repo>` loads the global MCP registration. Do not put Moodle tokens in global Codex config; provide them only through the local process environment.
 
-## Browser deadline MVP
+## Browser backend
 
-The opt-in browser backend visits `/my/`, waits for the rendered timeline, selects the visible native date filter, and extracts visible `[data-region="event-list-item"]` cards marked “Assignment is due”. It reads title, course label, assignment link, displayed date, and time from the rendered card and enclosing date wrapper. Results are chronologically ordered and deduplicated by link/date/title. Non-assignment events are ignored. Explicit no-events UI returns an empty array; absent or malformed timeline structure raises an extraction error. Timeline selection uses Moodle's `data-filter` values and is idempotent when the requested range is already active. Browser course discovery verifies an expected course route (`/my/courses.php` or its dashboard redirect), resets the overview to the All filter, waits for asynchronous cards, follows pagination, and raises when neither cards nor an explicit empty state is rendered. Browser authentication status is verified by loading the dashboard and checking the authenticated navigation; the saved-state file alone is not reported as authentication. The Playwright context uses Asia/Ho_Chi_Minh while returned display strings remain unchanged; no timezone is asserted and submission status is unknown. Offline synthetic parser and stdio tests do not verify live MCP compatibility or institutional permission.
+The opt-in browser backend visits `/my/`, waits for rendered timeline and course state, selects the visible native date filter, and extracts assignment deadlines. It also extracts course activities, deduplicating repeated DOM representations by canonical activity URL, downloads same-origin resources into atomic local storage, and reads bounded text from stored files (including PDFs through the required `pypdf` dependency). Course-specific announcements and forum tools first resolve the forum activity from the rendered course page. Authentication status is verified by loading the dashboard and checking authenticated navigation; the saved-state file alone is not reported as authentication. Submission tools remain disabled. Offline tests cover these paths; live UIT results are recorded in `docs/CAPABILITIES.md`.

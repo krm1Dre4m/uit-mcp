@@ -684,7 +684,15 @@ class BrowserDeadlineService:
             await page.goto(f"{self.settings.base_url}/course/view.php?id={course_id}", wait_until="domcontentloaded", timeout=int(self.settings.timeout_seconds * 1000))
             if "/login/" in page.url:
                 raise BrowserSessionExpiredError("Saved Moodle browser session has expired; run the interactive login utility again")
-            modules = await page.locator('li.activity, [data-for="section"] li').evaluate_all("""items => items.map((item, index) => { const a=item.querySelector('a[href]'); return {id:index+1, name:(a?.innerText||'').trim(), url:a?.href||'', type:item.className||'activity'} }).filter(x=>x.name && x.url)""")
+            raw_modules = await page.locator('li.activity, [data-for="section"] li').evaluate_all("""items => items.map((item, index) => { const a=item.querySelector('a[href]'); return {id:index+1, name:(a?.innerText||'').trim(), url:a?.href||'', type:item.className||'activity'} }).filter(x=>x.name && x.url)""")
+            modules = []
+            seen_urls: set[str] = set()
+            for module in raw_modules:
+                url = module["url"]
+                if url in seen_urls:
+                    continue
+                seen_urls.add(url)
+                modules.append(module)
             return {"course_id": course_id, "sections": [{"number": 1, "name": "", "modules": modules}]}
 
     async def download_resource(self, course_id: int, resource_url: str, filename: str) -> dict[str, object]:

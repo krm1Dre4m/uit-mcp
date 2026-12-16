@@ -1,6 +1,6 @@
 # UIT Courses MCP
 
-Local-first, read-only MCP server for a student's Moodle course data. M0?M4 provide feasibility tooling, Moodle REST transport, course/resource discovery, document downloads, and academic read models. M5 adds MCP stdio integration. Everything is mock-tested; there has been no live authenticated UIT verification.
+Local-first, read-only MCP server for a student's Moodle course data. The project includes Moodle REST transport, course/resource discovery, document downloads, rendered browser extraction, academic read models, and MCP stdio integration. Submission writes remain disabled.
 
 ## Setup
 
@@ -18,7 +18,7 @@ uv run uit-mcp serve
 
 ## Verification and limitations
 
-Offline tests use synthetic Moodle responses and HTTPX mocks. M5 also launches a subprocess through the MCP SDK stdio transport and tests initialization, tool discovery/schemas, invocation, stdout framing, and shutdown. Moodle REST behavior is mock-tested. Browser deadline parsing and stdio invocation use sanitized synthetic fixtures. A live dashboard deadline was observed in Phase 1, but the browser-backed MCP tool has not yet been live-validated. Codex CLI 0.177.3 was installed and its MCP command syntax was inspected. UIT token eligibility, function enablement, permissions, and response compatibility remain unverified.
+Offline tests use synthetic Moodle responses and HTTPX mocks. The MCP stdio suite tests initialization, tool discovery/schemas, invocation, stdout framing, and shutdown. The registered browser server was live-checked against UIT: authentication, CS115 discovery, course contents, resource download metadata, deadlines, assignment pages, and forum routing returned rendered data. The registered process still needs refreshing after the PDF dependency change before live PDF text extraction can be rechecked. UIT policy and REST permissions remain unverified.
 
 Local downloaded documents and JSON manifests are stored under `UIT_MCP_STORAGE_ROOT` (default `storage/`). Filenames are sanitized, downloads are size-limited and atomic, and the manifest supports unchanged-file detection. Codex registration commands are below. See `docs/ARCHITECTURE.md`, `docs/AUTHENTICATION.md`, and `docs/LOCAL-MOODLE.md` for details.
 
@@ -36,9 +36,9 @@ codex mcp remove uit-courses
 
 Set `UIT_MOODLE_WS_TOKEN` in the local environment that launches Codex/server; do not add it to the registration command/config.
 
-## Browser deadline MVP
+## Browser backend
 
-Opt in with `UIT_MCP_BACKEND=browser` and `UIT_MCP_AUTH_STATE` pointing to the existing ignored Playwright state file. Browser mode uses headless Chromium by default. Set `UIT_MCP_HEADLESS=false` for headed browser debugging. Interactive SSO authentication remains headed. Browser mode exposes verified deadline filters (`7_days`, `30_days`, `3_months`, `6_months`) and rendered course discovery/search. Course contents, document retrieval, assignment pages, and other academic browser tools remain unadvertised until their extraction paths are implemented and fixture-tested. Assignment submission is disabled. UIT automation policy remains unverified.
+Opt in with `UIT_MCP_BACKEND=browser` and `UIT_MCP_AUTH_STATE` pointing to the existing ignored Playwright state file. Browser mode uses headless Chromium by default; set `UIT_MCP_HEADLESS=false` for headed debugging. Interactive SSO authentication remains headed. The backend exposes rendered course discovery, course contents, same-origin resource downloads, bounded document reading, deadlines (`7_days`, `30_days`, `3_months`, `6_months`), assignment pages, announcements, forums, grades, calendar, and quiz views. PDF reading uses the required `pypdf` dependency. Assignment submission is disabled. See `docs/CAPABILITIES.md` for the live acceptance record.
 
 Codex registration (run from a shell whose environment is inherited by Codex; no secrets belong in Codex config):
 
@@ -47,4 +47,4 @@ codex mcp add uit-courses-browser --env UIT_MCP_BACKEND=browser --env "UIT_MCP_A
 codex mcp list
 ```
 
-Remove with `codex mcp remove uit-courses-browser`. Browser mode does not provide other course or academic tools.
+Remove with `codex mcp remove uit-courses-browser`.

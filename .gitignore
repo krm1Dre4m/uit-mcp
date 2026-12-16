@@ -41,3 +41,9 @@ auth-state.json
 storage/
 *.tmp
 *.temp
+
+# Local Sites and packaging experiments
+.agents/
+.site-work/
+plugins/
+site.tar.gz

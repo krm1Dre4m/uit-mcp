@@ -16,7 +16,7 @@ Engineering implemented with token-free validated references, streamed dedicated
 Assignments, assignment due events, news-forum discussion metadata, and grades are normalized. Grade access explicitly retrieves authenticated user ID from site info, supplies it to the grade function, and filters rows by that ID. Mock-tested; target Moodle API version/function enablement/permissions unverified.
 
 ## M5 ? MCP integration and consolidation
-Seven named tools use the existing services; no arbitrary Moodle calls or writes. SDK in-memory tests and real subprocess stdio integration test cover initialization, tool listing/schema, synthetic invocation, stdout protocol framing, stderr, and graceful shutdown. Actual Codex CLI version/syntax inspected locally and documented. **Engineering acceptance is implemented/tested; Moodle compatibility and UIT integration remain unverified.**
+The REST and browser surfaces use the existing services; no arbitrary Moodle calls or writes. SDK in-memory tests and real subprocess stdio integration cover initialization, tool listing/schema, invocation, stdout protocol framing, stderr, and graceful shutdown. Registered browser acceptance covered authenticated status, CS115 discovery and contents, resource download metadata, deadlines, assignment pages, and forum routing. PDF text extraction still needs a refreshed registered process after adding the required `pypdf` dependency.
 
 ## M6 ? Controlled assignment submission
 Not implemented. Requires separate user approval, policy review, preview, explicit confirmation, idempotency and verification. Do not start automatically.
@@ -30,10 +30,10 @@ Not implemented. Requires separate approval and opt-in design.
 - **Mock-verified:** unit/in-memory tests use synthetic responses.
 - **Subprocess-verified:** test launches Python server and exercises actual stdio JSON-RPC transport.
 - **Real Moodle compatibility:** not performed; recommended optional disposable environment is described in `LOCAL-MOODLE.md`, but not installed or launched.
-- **Live UIT:** no authenticated calls made; no permissions, supported functions, automation policy, or version are confirmed.
+- **Live UIT:** browser acceptance was performed through the registered authenticated server; REST permissions, Moodle policy, and institutional automation approval remain unverified.
 
-Stop on live calls, infrastructure installation, cross-process shared storage, or Moodle writes unless explicitly approved.
+Do not add infrastructure, shared cross-process storage, or Moodle writes in this milestone.
 
-## Browser deadline MVP
+## Browser backend
 
-A separate `UIT_MCP_BACKEND=browser` mode exposes only `get_deadlines` via the saved Playwright session and Moodle's native 7-day, 30-day, 3-month, and 6-month filters. Offline synthetic parser and MCP stdio tests are included. Live MCP invocation and institutional automation permission remain unverified; development authorization is not institutional permission.
+`UIT_MCP_BACKEND=browser` uses the saved Playwright session for rendered course discovery, course contents, same-origin resource downloads, bounded document reading, deadlines, assignment pages, announcements, forums, grades, calendar, and quizzes. Submission remains disabled. See `docs/CAPABILITIES.md` for the live acceptance record.
