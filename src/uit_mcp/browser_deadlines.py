@@ -33,6 +33,11 @@ _WINDOWS_ABSOLUTE = re.compile(r"^[A-Za-z]:")
 _SESSION_EXPIRED_MESSAGE = "Saved Moodle browser session has expired; run the interactive login utility again"
 _DOWNLOAD_SIZE_LIMIT = 50 * 1024 * 1024
 _MAX_REDIRECTS = 10
+_MAX_RESOURCE_RESULTS = 100
+_MAX_BATCH_DOWNLOADS = 10
+_MAX_BATCH_DOWNLOAD_BYTES = 100 * 1024 * 1024
+_MAX_BATCH_READS = 10
+_MAX_BATCH_READ_TOTAL_CHARS = 200_000
 
 BrowserDateRange = Literal["7_days", "30_days", "3_months", "6_months"]
 _DATE_FILTERS: dict[str, str] = {
@@ -1140,7 +1145,144 @@ class BrowserDeadlineService:
                 await self._establish_account(self._page)
         return self._scoped_storage().list_stored()
 
-    async def read_resource(self, relative_path: str) -> dict[str, object]:
+    async def find_resources(
+        self,
+        *,
+        query: str | None = None,
+        course_id: int | None = None,
+        section: str | int | None = None,
+        activity_type: str | None = "resource",
+        limit: int = 50,
+    ) -> dict[str, object]:
+        """Find remote course activities across visible courses with simple filters."""
+        if course_id is not None and (not isinstance(course_id, int) or isinstance(course_id, bool) or course_id <= 0):
+            raise BrowserExtractionError("course identifier is invalid")
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
+            raise BrowserExtractionError("resource limit must be a positive integer")
+        limit = min(limit, _MAX_RESOURCE_RESULTS)
+        needle = query.casefold().strip() if isinstance(query, str) else ""
+        section_needle = str(section).casefold().strip() if section is not None else ""
+        type_filter = activity_type.casefold().strip() if isinstance(activity_type, str) and activity_type.strip() else "resource"
+        courses = [Course(id=course_id, full_name=f"course-{course_id}", short_name=f"course-{course_id}")] if course_id is not None else await self.courses()
+        resources: list[dict[str, object]] = []
+        warnings: list[str] = []
+        truncated = False
+        for course in courses:
+            if len(resources) >= limit:
+                truncated = True
+                break
+            try:
+                contents = await self.course_contents(course.id)
+            except BrowserSessionExpiredError:
+                raise
+            except BrowserExtractionError as error:
+                warnings.append(f"course {course.id} contents could not be read: {error}")
+                continue
+            for section_item in contents.get("sections", []):
+                if not isinstance(section_item, dict):
+                    continue
+                if section_needle:
+                    section_matches = section_needle in str(section_item.get("name", "")).casefold() or section_needle == str(section_item.get("number", "")).casefold()
+                    if not section_matches:
+                        continue
+                for activity in section_item.get("activities", []):
+                    if not isinstance(activity, dict):
+                        continue
+                    if needle and needle not in str(activity.get("name", "")).casefold():
+                        continue
+                    if type_filter != "all" and type_filter != str(activity.get("activity_type", "")).casefold():
+                        continue
+                    resources.append({
+                        "course_id": course.id,
+                        "course_name": course.full_name,
+                        "section_id": section_item.get("id"),
+                        "section_number": section_item.get("number"),
+                        "section_name": section_item.get("name"),
+                        "activity_id": activity.get("id"),
+                        "name": activity.get("name"),
+                        "activity_type": activity.get("activity_type"),
+                        "module_type": activity.get("module_type"),
+                        "url": activity.get("url"),
+                    })
+                    if len(resources) >= limit:
+                        truncated = True
+                        break
+                if truncated:
+                    break
+        if truncated:
+            warnings.append(f"resource results were limited to {limit}")
+        return {"resources": resources, "warnings": warnings, "truncated": truncated}
+
+    async def download_resources(self, resources: list[dict[str, object]]) -> dict[str, object]:
+        """Download a bounded batch of same-origin resources, continuing past individual failures."""
+        if not isinstance(resources, list) or not resources:
+            raise BrowserExtractionError("resource batch is invalid")
+        if len(resources) > _MAX_BATCH_DOWNLOADS:
+            raise BrowserExtractionError(f"resource batch is limited to {_MAX_BATCH_DOWNLOADS} items")
+        results: list[dict[str, object]] = []
+        warnings: list[str] = []
+        total_bytes = 0
+        for item in resources:
+            if not isinstance(item, dict):
+                results.append({"status": "rejected", "detail": "resource entry is invalid"})
+                continue
+            course_id = item.get("course_id")
+            resource_url = item.get("resource_url")
+            filename = item.get("filename")
+            if not isinstance(course_id, int) or isinstance(course_id, bool) or course_id <= 0 or not isinstance(resource_url, str) or not isinstance(filename, str):
+                results.append({"status": "rejected", "detail": "course_id, resource_url, and filename are required"})
+                continue
+            if total_bytes >= _MAX_BATCH_DOWNLOAD_BYTES:
+                warnings.append("batch download stopped at the byte limit")
+                break
+            try:
+                result = await self.download_resource(course_id, resource_url, filename)
+            except BrowserSessionExpiredError:
+                raise
+            except (BrowserExtractionError, BrowserRenderingError, AuthenticationError, DocumentError) as error:
+                results.append({"course_id": course_id, "filename": filename, "status": "failed", "detail": str(error)})
+                continue
+            results.append({"status": "downloaded", **result})
+            total_bytes += int(result.get("size", 0) or 0)
+        return {"results": results, "warnings": list(dict.fromkeys(warnings))}
+
+    async def read_resources(self, relative_paths: list[str], *, max_chars_per_document: int = 20_000, max_total_chars: int = 50_000) -> dict[str, object]:
+        """Read a bounded batch of stored documents with explicit truncation metadata."""
+        if not isinstance(relative_paths, list) or not relative_paths:
+            raise BrowserExtractionError("stored resource batch is invalid")
+        if len(relative_paths) > _MAX_BATCH_READS:
+            raise BrowserExtractionError(f"stored resource batch is limited to {_MAX_BATCH_READS} items")
+        per_document = min(max(1, int(max_chars_per_document)), 200_000)
+        total_limit = min(max(1, int(max_total_chars)), _MAX_BATCH_READ_TOTAL_CHARS)
+        documents: list[dict[str, object]] = []
+        warnings: list[str] = []
+        consumed = 0
+        for relative_path in relative_paths:
+            if not isinstance(relative_path, str):
+                documents.append({"path": "", "error": "stored resource path is invalid"})
+                continue
+            remaining = total_limit - consumed
+            if remaining <= 0:
+                warnings.append("batch read stopped at the total character limit")
+                break
+            try:
+                result = await self.read_resource(relative_path, max_chars=min(per_document, remaining))
+            except BrowserSessionExpiredError:
+                raise
+            except DocumentError as error:
+                documents.append({"path": relative_path, "error": str(error)})
+                continue
+            if result.get("truncated"):
+                warnings.append(f"{relative_path} was truncated")
+            text = str(result.get("text", ""))
+            consumed += len(text)
+            documents.append({**result, "path": relative_path})
+            if len(text) >= remaining:
+                warnings.append("batch read stopped at the total character limit")
+                break
+        return {"documents": documents, "warnings": list(dict.fromkeys(warnings)), "truncated": bool(warnings)}
+
+    async def read_resource(self, relative_path: str, *, max_chars: int = 200_000) -> dict[str, object]:
         if _is_private_relative_path(relative_path):
             raise DocumentError("stored resource path is invalid")
         if self._storage_is_explicit:
@@ -1152,7 +1294,7 @@ class BrowserDeadlineService:
                     assert self._page is not None
                     await self._establish_account(self._page)
             storage = self._scoped_storage()
-        return DocumentService(None, storage).read_stored(relative_path)  # type: ignore[arg-type]
+        return DocumentService(None, storage).read_stored(relative_path, max_chars=max_chars)  # type: ignore[arg-type]
 
     async def _same_origin_path(
         self, page: Page, href: str, allowed_paths: set[str], *, query_param: str = "id"

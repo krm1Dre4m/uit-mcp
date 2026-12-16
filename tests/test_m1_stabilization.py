@@ -496,10 +496,10 @@ async def test_mcp_registry_runtime_identity_and_async_read(tmp_path: Path, monk
     async with create_connected_server_and_client_session(server) as session:
         await session.initialize()
         names = {tool.name for tool in (await session.list_tools()).tools}
-        assert len(names) == 21
+        assert len(names) == 24
         assert {"prepare_submission", "submit_assignment", "verify_submission"}.isdisjoint(names)
         assert "get_submission_status" in names
-        assert "list_stored_resources" in names
+        assert {"list_stored_resources", "find_resources", "download_resources", "read_resources"} <= names
         status_result = await session.call_tool("get_server_status", {})
         read_result = await session.call_tool("read_resource", {"relative_path": "courses/note.txt"})
     assert status_result.isError is False, status_result.content

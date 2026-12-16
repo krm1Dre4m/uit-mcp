@@ -214,6 +214,7 @@ class DocumentStorage:
                     "course_id": entry.course_id,
                     "section_id": entry.section_id,
                     "module_id": entry.module_id,
+                    "resource_ref": entry.source_file_identity,
                     "filename": entry.original_filename,
                     "local_path": entry.local_relative_path,
                     "size": local.stat().st_size if local.is_file() else entry.expected_file_size,

@@ -154,9 +154,48 @@ def build_mcp_server(
             async def search_courses(query: str) -> list[dict[str, Any]]:
                 needle = query.casefold().strip()
                 return _jsonable([course for course in await browser_deadlines.courses() if needle in course.full_name.casefold()])
-            @server.tool(name="get_course_contents", description="Get visible activities from a rendered Moodle course page.", annotations=READ_ONLY_ANNOTATIONS)
-            async def get_course_contents(course_id: int) -> dict[str, Any]:
-                return _jsonable(await browser_deadlines.course_contents(course_id))
+            @server.tool(name="get_course_contents", description="Get visible activities from a rendered Moodle course page, optionally filtered by section, name, or activity type.", annotations=READ_ONLY_ANNOTATIONS)
+            async def get_course_contents(
+                course_id: int,
+                section: str | int | None = None,
+                query: str | None = None,
+                activity_type: str | None = None,
+            ) -> dict[str, Any]:
+                result = await browser_deadlines.course_contents(course_id)
+                if section is None and query is None and activity_type is None:
+                    return _jsonable(result)
+                section_needle = str(section).casefold().strip() if section is not None else ""
+                name_needle = query.casefold().strip() if isinstance(query, str) else ""
+                type_filter = activity_type.casefold().strip() if isinstance(activity_type, str) and activity_type.strip() else ""
+                sections = []
+                for item in result.get("sections", []):
+                    if section_needle and not (
+                        section_needle in str(item.get("name", "")).casefold()
+                        or section_needle == str(item.get("number", "")).casefold()
+                    ):
+                        continue
+                    activities = [
+                        activity for activity in item.get("activities", [])
+                        if (not name_needle or name_needle in str(activity.get("name", "")).casefold())
+                        and (not type_filter or type_filter == "all" or str(activity.get("activity_type", "")).casefold() == type_filter)
+                    ]
+                    sections.append({**item, "activity_count": len(activities), "activities": activities})
+                return _jsonable({**result, "sections": sections})
+            @server.tool(name="find_resources", description="Find courses activities or documents by name, course, section, and activity type.", annotations=READ_ONLY_ANNOTATIONS)
+            async def find_resources(
+                query: str | None = None,
+                course_id: int | None = None,
+                section: str | int | None = None,
+                activity_type: str | None = "resource",
+                limit: int = 50,
+            ) -> dict[str, Any]:
+                return _jsonable(await browser_deadlines.find_resources(query=query, course_id=course_id, section=section, activity_type=activity_type, limit=limit))
+            @server.tool(name="download_resources", description="Download a bounded batch of same-origin Moodle resources.", annotations=READ_ONLY_ANNOTATIONS)
+            async def download_resources(resources: list[dict[str, Any]]) -> dict[str, Any]:
+                return _jsonable(await browser_deadlines.download_resources(resources))
+            @server.tool(name="read_resources", description="Read bounded text from a batch of stored documents.", annotations=READ_ONLY_ANNOTATIONS)
+            async def read_resources(relative_paths: list[str], max_chars_per_document: int = 20_000, max_total_chars: int = 50_000) -> dict[str, Any]:
+                return _jsonable(await browser_deadlines.read_resources(relative_paths, max_chars_per_document=max_chars_per_document, max_total_chars=max_total_chars))
             @server.tool(name="download_resource", description="Download one same-origin Moodle resource through the authenticated browser.", annotations=READ_ONLY_ANNOTATIONS)
             async def download_resource(course_id: int, resource_url: str, filename: str) -> dict[str, Any]:
                 return _jsonable(await browser_deadlines.download_resource(course_id, resource_url, filename))

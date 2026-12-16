@@ -7,6 +7,7 @@ from playwright.async_api import Error as PlaywrightError
 
 from uit_mcp.browser_deadlines import BrowserDeadlineService, BrowserExtractionError, BrowserSessionExpiredError, BrowserRenderingError
 from uit_mcp.config import Settings
+from uit_mcp.course_models import Course as _Course
 from uit_mcp.document_storage import DocumentStorage
 from uit_mcp.document_service import DocumentService
 from uit_mcp.errors import DocumentError
@@ -407,3 +408,50 @@ async def test_browser_list_stored_resources_reports_account_scope(tmp_path: Pat
     assert listed[0]["course_id"] == 7
     assert listed[0]["exists"] is True
     assert root_storage.with_account("222").list_stored() == []
+
+@pytest.mark.asyncio
+async def test_browser_resource_discovery_and_bounded_batches(tmp_path: Path) -> None:
+    class _DiscoveryService(BrowserDeadlineService):
+        async def courses(self) -> list[dict[str, object]]:
+            return [_Course(id=1073, full_name="CS115", short_name="CS115"), _Course(id=7, full_name="Other", short_name="Other")]
+
+        async def course_contents(self, course_id: int) -> dict[str, object]:
+            if course_id == 7:
+                return {"course_id": 7, "sections": [{"id": 1, "number": 0, "name": "General", "activities": []}], "warnings": []}
+            return {
+                "course_id": 1073,
+                "sections": [
+                    {
+                        "id": 1,
+                        "number": 1,
+                        "name": "Slides",
+                        "activities": [
+                            {"id": 24443, "name": "Linear Regression", "activity_type": "resource", "module_type": "resource", "url": "https://courses.example.test/mod/resource/view.php?id=24443"},
+                            {"id": 24444, "name": "Gradient Descent", "activity_type": "resource", "module_type": "resource", "url": "https://courses.example.test/mod/resource/view.php?id=24444"},
+                            {"id": 22284, "name": "Quiz 1", "activity_type": "quiz", "module_type": "quiz", "url": "https://courses.example.test/mod/quiz/view.php?id=22284"},
+                        ],
+                    }
+                ],
+                "warnings": [],
+            }
+
+    service = _DiscoveryService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        page=_Page(b"document"),
+        storage=DocumentStorage(tmp_path),
+    )
+    found = await service.find_resources(query="linear", section="slides", activity_type="resource", limit=5)
+    assert [item["activity_id"] for item in found["resources"]] == [24443]
+    quizzes = await service.find_resources(course_id=1073, activity_type="quiz")
+    assert [item["activity_id"] for item in quizzes["resources"]] == [22284]
+
+    batch = await service.download_resources([
+        {"course_id": 7, "resource_url": "/pluginfile.php/7/lecture.txt", "filename": "lecture.txt"},
+        {"course_id": 7, "resource_url": "https://elsewhere.example/file.txt", "filename": "bad.txt"},
+    ])
+    assert [item["status"] for item in batch["results"]] == ["downloaded", "failed"]
+    path = batch["results"][0]["local_path"]
+    read = await service.read_resources([path], max_chars_per_document=4, max_total_chars=10)
+    assert read["documents"][0]["text"] == "docu"
+    assert read["documents"][0]["truncated"] is True
+    assert read["warnings"]
