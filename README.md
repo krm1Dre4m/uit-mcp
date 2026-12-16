@@ -38,7 +38,7 @@ Set `UIT_MOODLE_WS_TOKEN` in the local environment that launches Codex/server; d
 
 ## Browser backend
 
-Opt in with `UIT_MCP_BACKEND=browser` and `UIT_MCP_AUTH_STATE` pointing to the existing ignored Playwright state file. Browser mode uses headless Chromium by default; set `UIT_MCP_HEADLESS=false` for headed debugging. Interactive SSO authentication remains headed. The backend exposes rendered course discovery, course contents, same-origin resource downloads, bounded document reading, deadlines (`7_days`, `30_days`, `3_months`, `6_months`), assignment pages, announcements, forums, grades, calendar, and quiz views. PDF reading uses the required `pypdf` dependency. Assignment submission is disabled. See `docs/CAPABILITIES.md` for the live acceptance record.
+Opt in with `UIT_MCP_BACKEND=browser` and `UIT_MCP_AUTH_STATE` pointing to the existing ignored Playwright state file. Browser mode uses headless Chromium by default; set `UIT_MCP_HEADLESS=false` for headed debugging. Interactive SSO authentication remains headed. The backend exposes rendered course discovery, course contents, same-origin resource downloads, account-scoped stored-resource listing, bounded document reading, deadlines (`7_days`, `30_days`, `3_months`, `6_months`), assignment pages, announcements, forums, grades, calendar, and quiz views. PDF reading uses the required `pypdf` dependency. Assignment submission is disabled. See `docs/CAPABILITIES.md` for the live acceptance record.
 
 Codex registration (run from a shell whose environment is inherited by Codex; no secrets belong in Codex config):
 
