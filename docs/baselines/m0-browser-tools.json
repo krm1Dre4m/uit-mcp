@@ -1,0 +1,680 @@
+{
+  "tool_count": 23,
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Download one same-origin Moodle resource through the authenticated browser.",
+      "inputSchema": {
+        "properties": {
+          "course_id": {
+            "title": "Course Id",
+            "type": "integer"
+          },
+          "filename": {
+            "title": "Filename",
+            "type": "string"
+          },
+          "resource_url": {
+            "title": "Resource Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "course_id",
+          "resource_url",
+          "filename"
+        ],
+        "title": "download_resourceArguments",
+        "type": "object"
+      },
+      "name": "download_resource",
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "download_resourceDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Read rendered course announcements.",
+      "inputSchema": {
+        "properties": {
+          "course_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Course Id"
+          }
+        },
+        "title": "get_announcementsArguments",
+        "type": "object"
+      },
+      "name": "get_announcements",
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "get_announcementsDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Read visible assignment requirements and status.",
+      "inputSchema": {
+        "properties": {
+          "assignment_url": {
+            "title": "Assignment Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "assignment_url"
+        ],
+        "title": "get_assignmentArguments",
+        "type": "object"
+      },
+      "name": "get_assignment",
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "get_assignmentDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "List visible assignment attachments.",
+      "inputSchema": {
+        "properties": {
+          "assignment_url": {
+            "title": "Assignment Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "assignment_url"
+        ],
+        "title": "get_assignment_attachmentsArguments",
+        "type": "object"
+      },
+      "name": "get_assignment_attachments",
+      "outputSchema": {
+        "properties": {
+          "result": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Result",
+            "type": "array"
+          }
+        },
+        "required": [
+          "result"
+        ],
+        "title": "get_assignment_attachmentsOutput",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Read visible assignment feedback text.",
+      "inputSchema": {
+        "properties": {
+          "assignment_url": {
+            "title": "Assignment Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "assignment_url"
+        ],
+        "title": "get_assignment_feedbackArguments",
+        "type": "object"
+      },
+      "name": "get_assignment_feedback",
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "get_assignment_feedbackDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Verify browser authentication against the rendered Moodle dashboard.",
+      "inputSchema": {
+        "properties": {},
+        "title": "get_auth_statusArguments",
+        "type": "object"
+      },
+      "name": "get_auth_status",
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "get_auth_statusDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Read rendered calendar events.",
+      "inputSchema": {
+        "properties": {
+          "course_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Course Id"
+          }
+        },
+        "title": "get_calendarArguments",
+        "type": "object"
+      },
+      "name": "get_calendar",
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "get_calendarDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Report backend capability matrix.",
+      "inputSchema": {
+        "properties": {},
+        "title": "get_capabilitiesArguments",
+        "type": "object"
+      },
+      "name": "get_capabilities",
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "get_capabilitiesDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Get visible activities from a rendered Moodle course page.",
+      "inputSchema": {
+        "properties": {
+          "course_id": {
+            "title": "Course Id",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "course_id"
+        ],
+        "title": "get_course_contentsArguments",
+        "type": "object"
+      },
+      "name": "get_course_contents",
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "get_course_contentsDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Get assignment deadlines from the authenticated Moodle dashboard timeline. Browser mode supports 7_days, 30_days, 3_months, and 6_months.",
+      "inputSchema": {
+        "properties": {
+          "date_range": {
+            "default": "7_days",
+            "enum": [
+              "7_days",
+              "30_days",
+              "3_months",
+              "6_months"
+            ],
+            "title": "Date Range",
+            "type": "string"
+          }
+        },
+        "title": "get_deadlinesArguments",
+        "type": "object"
+      },
+      "name": "get_deadlines",
+      "outputSchema": {
+        "properties": {
+          "result": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Result",
+            "type": "array"
+          }
+        },
+        "required": [
+          "result"
+        ],
+        "title": "get_deadlinesOutput",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Read rendered forum discussions.",
+      "inputSchema": {
+        "properties": {
+          "course_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Course Id"
+          }
+        },
+        "title": "get_forum_discussionsArguments",
+        "type": "object"
+      },
+      "name": "get_forum_discussions",
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "get_forum_discussionsDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Read the authenticated student's rendered grade page.",
+      "inputSchema": {
+        "properties": {
+          "course_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Course Id"
+          }
+        },
+        "title": "get_gradesArguments",
+        "type": "object"
+      },
+      "name": "get_grades",
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "get_gradesDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Read rendered quiz information and attempt status.",
+      "inputSchema": {
+        "properties": {
+          "quiz_url": {
+            "title": "Quiz Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "quiz_url"
+        ],
+        "title": "get_quiz_infoArguments",
+        "type": "object"
+      },
+      "name": "get_quiz_info",
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "get_quiz_infoDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Report server health and backend mode.",
+      "inputSchema": {
+        "properties": {},
+        "title": "get_server_statusArguments",
+        "type": "object"
+      },
+      "name": "get_server_status",
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "get_server_statusDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Read the visibly reported assignment submission status.",
+      "inputSchema": {
+        "properties": {
+          "assignment_url": {
+            "title": "Assignment Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "assignment_url"
+        ],
+        "title": "get_submission_statusArguments",
+        "type": "object"
+      },
+      "name": "get_submission_status",
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "get_submission_statusDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "List courses visible in the authenticated Moodle browser session.",
+      "inputSchema": {
+        "properties": {},
+        "title": "list_coursesArguments",
+        "type": "object"
+      },
+      "name": "list_courses",
+      "outputSchema": {
+        "properties": {
+          "result": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Result",
+            "type": "array"
+          }
+        },
+        "required": [
+          "result"
+        ],
+        "title": "list_coursesOutput",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Read rendered forum listings.",
+      "inputSchema": {
+        "properties": {
+          "course_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Course Id"
+          }
+        },
+        "title": "list_forumsArguments",
+        "type": "object"
+      },
+      "name": "list_forums",
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "list_forumsDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Read rendered quiz listings.",
+      "inputSchema": {
+        "properties": {
+          "course_id": {
+            "title": "Course Id",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "course_id"
+        ],
+        "title": "list_quizzesArguments",
+        "type": "object"
+      },
+      "name": "list_quizzes",
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "list_quizzesDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Controlled assignment submission is disabled by configuration.",
+      "inputSchema": {
+        "properties": {},
+        "title": "prepare_submissionArguments",
+        "type": "object"
+      },
+      "name": "prepare_submission",
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "prepare_submissionDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Read bounded text from a stored Moodle resource.",
+      "inputSchema": {
+        "properties": {
+          "relative_path": {
+            "title": "Relative Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "relative_path"
+        ],
+        "title": "read_resourceArguments",
+        "type": "object"
+      },
+      "name": "read_resource",
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "read_resourceDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Search courses visible in the authenticated Moodle browser session.",
+      "inputSchema": {
+        "properties": {
+          "query": {
+            "title": "Query",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "title": "search_coursesArguments",
+        "type": "object"
+      },
+      "name": "search_courses",
+      "outputSchema": {
+        "properties": {
+          "result": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Result",
+            "type": "array"
+          }
+        },
+        "required": [
+          "result"
+        ],
+        "title": "search_coursesOutput",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Controlled assignment submission is disabled by configuration.",
+      "inputSchema": {
+        "properties": {},
+        "title": "submit_assignmentArguments",
+        "type": "object"
+      },
+      "name": "submit_assignment",
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "submit_assignmentDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Controlled assignment submission is disabled by configuration.",
+      "inputSchema": {
+        "properties": {},
+        "title": "verify_submissionArguments",
+        "type": "object"
+      },
+      "name": "verify_submission",
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "verify_submissionDictOutput",
+        "type": "object"
+      }
+    }
+  ]
+}

@@ -1185,6 +1185,16 @@ class BrowserDeadlineService:
             return self.storage
         return self.storage.with_account(self._account_scope())
 
+    async def google_drive_storage(self) -> DocumentStorage:
+        """Return this browser account's storage scope without sharing browser cookies."""
+        if self._storage_is_explicit:
+            return self.storage
+        async with self._lock:
+            await self.start()
+            assert self._page is not None
+            await self._establish_account(self._page)
+            return self._scoped_storage()
+
     async def list_stored_resources(self) -> list[dict[str, object]]:
         """List documents already downloaded into this account's storage scope."""
         if self._storage_is_explicit:
@@ -1403,10 +1413,16 @@ class BrowserDeadlineService:
                     label: clean(row.querySelector('th, td')?.innerText),
                     value: clean(row.children[1]?.innerText),
                 })).filter(row => row.label);
+                const submissionFileLinks = [...document.querySelectorAll('.submissionstatustable a[href*="/assignsubmission_file/"]')]
+                    .map(a => {
+                        const href = a.getAttribute('href') || '';
+                        const name = clean(a.innerText) || clean(decodeURIComponent((href.split('?')[0].split('/').pop() || '')));
+                        return {name, href: new URL(href, location.href).href};
+                    }).filter(link => link.name);
                 const commentLink = [...document.querySelectorAll('a[href*="view.php?id="]')]
                     .map(a => a.href || '')
                     .find(href => /\/mod\/assign\/view\.php\?id=/.test(href) && /comments?/i.test(href) || false) || '';
-                return {title, dates, requirements, attachmentLinks, statusRows, commentLink};
+                return {title, dates, requirements, attachmentLinks, statusRows, submissionFileLinks, commentLink};
             }""")
             warnings: list[str] = []
             attachments: list[dict[str, object]] = []
@@ -1447,9 +1463,25 @@ class BrowserDeadlineService:
                 if not submission_text:
                     warnings.append("submission status row was not found")
             submission_files: list[dict[str, object]] = []
-            for row in data.get("statusRows", []):
-                if str(row.get("label", "")).casefold() == "file submissions":
-                    submission_files.append({"name": row.get("value", "")})
+            seen_submission_urls: set[str] = set()
+            for link in data.get("submissionFileLinks", []) or []:
+                href = str(link.get("href", "") or "").strip()
+                try:
+                    saved = _validated_download_url(self.settings.base_url, href)
+                except BrowserExtractionError:
+                    continue
+                if saved in seen_submission_urls:
+                    continue
+                seen_submission_urls.add(saved)
+                submission_files.append({
+                    "name": " ".join(str(link.get("name", "")).split()),
+                    "url": saved,
+                    "path": urlsplit(saved).path,
+                })
+            if not submission_files:
+                for row in data.get("statusRows", []):
+                    if str(row.get("label", "")).casefold() == "file submissions" and str(row.get("value", "")).strip():
+                        submission_files.append({"name": row.get("value", "")})
             if not data.get("dates"):
                 warnings.append("assignment dates were not found on the page")
             return {
@@ -1535,7 +1567,32 @@ class BrowserDeadlineService:
                     const value = clean(row.children[1]?.innerText);
                     if (label) summary[label] = value;
                 }
-                return {title, dates, info, summary};
+                const attemptNodes = [...document.querySelectorAll('.quizattempt, .quizattemptsummary, [id^="quizattempt"]')].filter(n => n.querySelector('table.quizreviewsummary'));
+                const attemptContainers = attemptNodes.length ? attemptNodes : [...document.querySelectorAll('table.quizreviewsummary')];
+                const attempts = attemptContainers.map(node => {
+                    const att = {};
+                    const table = node.matches('table.quizreviewsummary') ? node : (node.querySelector('table.quizreviewsummary') || node);
+                    for (const row of table.querySelectorAll('tr')) {
+                        const label = clean(row.children[0]?.innerText).replace(/:$/, '');
+                        const value = clean(row.children[1]?.innerText);
+                        if (label && value && !(label in att)) att[label] = value;
+                    }
+                    let container = node;
+                    for (let i = 0; i < 4 && container && !container.querySelector('a[href*="/mod/quiz/review.php"]'); i += 1) {
+                        container = container.parentElement;
+                    }
+                    const scope = container || node;
+                    const link = [...scope.querySelectorAll('a[href*="/mod/quiz/review.php"], a[href*="/mod/quiz/summary.php"]')]
+                        .map(a => ({name: clean(a.innerText), href: a.href || a.getAttribute('href') || ''}))
+                        .find(a => a.href) || null;
+                    const heading = clean(scope.querySelector('h3, h4, h5, .quizattempthead, .panel-title')?.innerText);
+                    return {label: heading, summary: att, review_url: link ? link.href : '', review_label: link ? link.name : ''};
+                });
+                const reviewLinks = [...document.querySelectorAll('a[href*="/mod/quiz/review.php"]')]
+                    .map(a => ({name: clean(a.innerText), href: a.href || a.getAttribute('href') || ''}))
+                    .filter(a => a.href);
+                const finalGrade = clean([...document.querySelectorAll('h2, h3, .quizinfo p')].map(n => n.innerText).find(t => /final grade for this quiz/i.test(t || '')));
+                return {title, dates, info, summary, attempts, reviewLinks, finalGrade};
             }""")
             warnings: list[str] = []
             if not data.get("title"):
@@ -1544,19 +1601,98 @@ class BrowserDeadlineService:
                 warnings.append("quiz dates were not found")
             if not data.get("summary") and not data.get("info"):
                 warnings.append("quiz information rows were not found")
+            attempts: list[dict[str, object]] = []
+            for item in data.get("attempts", []) or []:
+                if not isinstance(item, dict):
+                    continue
+                review_url = ""
+                raw_review = str(item.get("review_url", "") or "")
+                if raw_review:
+                    candidate = urlsplit(urljoin(clean_url, raw_review))
+                    origin = urlsplit(self.settings.base_url)
+                    if (
+                        candidate.scheme == "https"
+                        and candidate.netloc == origin.netloc
+                        and candidate.path in {"/mod/quiz/review.php", "/mod/quiz/summary.php"}
+                        and not candidate.fragment
+                    ):
+                        review_url = urlunsplit((candidate.scheme, candidate.netloc, candidate.path, candidate.query, ""))
+                attempts.append({
+                    "label": item.get("label", ""),
+                    "summary": item.get("summary", {}),
+                    "review_url": review_url,
+                })
+            review_url = ""
+            for link in data.get("reviewLinks", []) or []:
+                raw_review = str(link.get("href", "") or "")
+                if not raw_review:
+                    continue
+                candidate = urlsplit(urljoin(clean_url, raw_review))
+                origin = urlsplit(self.settings.base_url)
+                if (
+                    candidate.scheme == "https"
+                    and candidate.netloc == origin.netloc
+                    and candidate.path == "/mod/quiz/review.php"
+                    and not candidate.fragment
+                ):
+                    review_url = urlunsplit((candidate.scheme, candidate.netloc, candidate.path, candidate.query, ""))
+                    break
+            if not attempts and data.get("summary"):
+                attempts.append({"label": "Attempt summary", "summary": data.get("summary", {}), "review_url": review_url})
             return {
                 "url": clean_url,
                 "title": data.get("title", ""),
                 "dates_display": data.get("dates", ""),
                 "info": data.get("info", {}),
                 "attempt": data.get("summary", {}),
+                "attempts": attempts,
+                "review_url": review_url,
+                "final_grade": data.get("finalGrade", ""),
                 "warnings": warnings,
             }
 
     async def grades(self, course_id: int | None = None) -> dict[str, object]:
         if course_id is not None and (not isinstance(course_id, int) or isinstance(course_id, bool) or course_id <= 0):
             raise BrowserExtractionError("course identifier is invalid")
-        query = f"?id={course_id}" if course_id is not None else ""
+        if course_id is None:
+            async with self._lock:
+                await self.start()
+                assert self._page is not None
+                page = self._page
+                await self._goto_academic_page(page, f"{self.settings.base_url}/grade/report/overview/index.php")
+                await self._require_authenticated_page(page)
+                await self._remember_account(page)
+                data = await page.evaluate(r"""() => {
+                    const clean = value => (value || '').replace(/\s+/g, ' ').trim();
+                    const table = document.querySelector('table.generaltable');
+                    if (!table) return {found: false, headers: [], items: []};
+                    const headers = [...table.querySelectorAll('thead th')].map(th => clean(th.innerText));
+                    const items = [...table.querySelectorAll('tbody tr')].map(row => {
+                        const link = row.querySelector('a[href]');
+                        const cells = [...row.children].map(cell => clean(cell.innerText));
+                        if (cells.length < 2 || !cells[0]) return null;
+                        let courseId = null;
+                        if (link) {
+                            try {
+                                const id = new URL(link.href, location.href).searchParams.get('id');
+                                courseId = id && /^\d+$/.test(id) ? Number(id) : null;
+                            } catch (_) {}
+                        }
+                        return {course_id: courseId, course_name: cells[0], grade: cells[1]};
+                    }).filter(Boolean);
+                    return {found: true, headers, items};
+                }""")
+                warnings: list[str] = []
+                if not data.get("found"):
+                    warnings.append("grade overview table was not found on the rendered page")
+                return {
+                    "course_id": None,
+                    "report": "overview",
+                    "headers": data.get("headers", []),
+                    "items": data.get("items", []),
+                    "warnings": warnings,
+                }
+        query = f"?id={course_id}"
         async with self._lock:
             await self.start()
             assert self._page is not None
@@ -1668,27 +1804,67 @@ class BrowserDeadlineService:
                 warnings.append("no calendar events were extracted from the rendered page")
             return {"course_id": course_id, "events": events, "warnings": warnings}
 
-    async def _forum_course_id(self, course_id: int) -> str:
+    async def _forum_activities(self, course_id: int) -> list[dict[str, str]]:
         async with self._lock:
             await self.start()
             assert self._page is not None
             page = self._page
             await self._goto_academic_page(page, f"{self.settings.base_url}/course/view.php?id={course_id}")
             await self._require_authenticated_page(page)
-            forum_url = _forum_activity_url(
-                self.settings.base_url,
-                await page.locator('a[href*="/mod/forum/view.php?id="]').evaluate_all("links => links.map(a => a.href)"),
+            rows = await page.locator('a[href*="/mod/forum/view.php?id="]').evaluate_all(
+                """links => links.map(a => ({
+                    name: ((a.closest('[data-activityname]')?.getAttribute('data-activityname')) || a.getAttribute('data-activityname') || a.innerText || '').replace(/\\s+/g, ' ').trim(),
+                    href: a.href || a.getAttribute('href') || '',
+                }))"""
             )
-            if forum_url is None:
-                return ""
-            return forum_url
+            if not isinstance(rows, list):
+                return []
+            if rows and isinstance(rows[0], str):
+                links = rows
+                return [{"name": "", "url": url} for url in links if _forum_activity_url(self.settings.base_url, [url])]
+            activities: list[dict[str, str]] = []
+            seen: set[str] = set()
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                url = _forum_activity_url(self.settings.base_url, [str(row.get("href", ""))])
+                if not url or url in seen:
+                    continue
+                seen.add(url)
+                activities.append({"name": str(row.get("name", "")), "url": url})
+            return activities
+
+    async def _forum_course_id(self, course_id: int) -> str:
+        activities = await self._forum_activities(course_id)
+        if not activities:
+            return ""
+        for item in activities:
+            if "thông báo" in item["name"].casefold() or "announcement" in item["name"].casefold() or "news" in item["name"].casefold():
+                return item["url"]
+        return activities[0]["url"]
+
+    async def list_forums(self, course_id: int | None = None) -> dict[str, object]:
+        if course_id is None:
+            raise BrowserExtractionError("forum retrieval requires a course identifier")
+        if not isinstance(course_id, int) or isinstance(course_id, bool) or course_id <= 0:
+            raise BrowserExtractionError("course identifier is invalid")
+        activities = await self._forum_activities(course_id)
+        warnings = [] if activities else ["no visible forum activity was found in the course"]
+        return {"course_id": course_id, "forums": activities, "warnings": warnings}
 
     async def forum_discussions(self, course_id: int | None = None, *, include_posts: bool = True) -> dict[str, object]:
         if course_id is None:
             raise BrowserExtractionError("forum retrieval requires a course identifier")
         if not isinstance(course_id, int) or isinstance(course_id, bool) or course_id <= 0:
             raise BrowserExtractionError("course identifier is invalid")
-        forum_url = await self._forum_course_id(course_id)
+        activities = await self._forum_activities(course_id)
+        forum_url = ""
+        for item in activities:
+            if "thông báo" in item["name"].casefold() or "announcement" in item["name"].casefold() or "news" in item["name"].casefold():
+                forum_url = item["url"]
+                break
+        if not forum_url and activities:
+            forum_url = activities[0]["url"]
         if not forum_url:
             return {"course_id": course_id, "forum_url": "", "discussions": [], "warnings": ["no visible forum activity was found in the course"]}
         async with self._lock:
@@ -1744,7 +1920,31 @@ class BrowserDeadlineService:
                     "replies": item.get("replies", ""),
                 })
             if not discussions:
-                warnings.append("no forum discussions were extracted from the rendered forum page")
+                inline = await page.evaluate(r"""() => {
+                    const clean = value => (value || '').replace(/\\s+/g, ' ').trim();
+                    const nodes = [...document.querySelectorAll('[data-region="post"], .forumpost, .post-content-container, .posting')];
+                    const seen = new Set();
+                    for (const node of nodes) {
+                        const key = node.id || node.getAttribute('data-post-id') || clean(node.innerText).slice(0, 120);
+                        if (!key || seen.has(key)) continue;
+                        seen.add(key);
+                        const body = node.querySelector('[data-region="post-content"], .post-content, .posting') || node;
+                        const text = clean(body.innerText).slice(0, 10000);
+                        if (text.length > 20) return {title: clean(document.querySelector('h1')?.innerText), text};
+                    }
+                    return null;
+                }""")
+                if isinstance(inline, dict) and str(inline.get("text", "")).strip():
+                    discussions.append({
+                        "discussion_id": None,
+                        "title": str(inline.get("title", "")),
+                        "url": forum_url,
+                        "author_display": "",
+                        "posted_at": "",
+                        "last_post_display": "",
+                        "replies": "",
+                        "inline_text": str(inline.get("text", "")),
+                    })
         if include_posts and discussions:
             async with self._lock:
                 await self.start()

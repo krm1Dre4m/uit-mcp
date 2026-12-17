@@ -455,3 +455,142 @@ async def test_browser_resource_discovery_and_bounded_batches(tmp_path: Path) ->
     assert read["documents"][0]["text"] == "docu"
     assert read["documents"][0]["truncated"] is True
     assert read["warnings"]
+
+@pytest.mark.asyncio
+async def test_browser_assignment_returns_one_entry_per_submitted_file(tmp_path: Path) -> None:
+    class _MultiFilePage(_Page):
+        async def evaluate(self, _script: str) -> object:
+            return {
+                "title": "Lab 2",
+                "dates": "Due: 10 October 2026, 12:00 PM",
+                "requirements": "Submit files.",
+                "attachmentLinks": [],
+                "statusRows": [{"label": "Submission status", "value": "Submitted for grading"}],
+                "submissionFileLinks": [
+                    {"name": "report.pdf", "href": "https://courses.example.test/pluginfile.php/1/assignsubmission_file/submission_files/2/report.pdf?forcedownload=1"},
+                    {"name": "capture.pcapng", "href": "https://courses.example.test/pluginfile.php/1/assignsubmission_file/submission_files/2/capture.pcapng?forcedownload=1"},
+                    {"name": "outside.pdf", "href": "https://elsewhere.example/outside.pdf"},
+                ],
+                "commentLink": "",
+            }
+
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        page=_MultiFilePage(),
+    )
+    result = await service.assignment("https://courses.example.test/mod/assign/view.php?id=22838")
+    assert [item["name"] for item in result["submission_files"]] == ["report.pdf", "capture.pcapng"]
+    assert [item["path"] for item in result["submission_files"]] == [
+        "/pluginfile.php/1/assignsubmission_file/submission_files/2/report.pdf",
+        "/pluginfile.php/1/assignsubmission_file/submission_files/2/capture.pcapng",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_browser_grades_overview_lists_course_totals(tmp_path: Path) -> None:
+    class _OverviewPage(_Page):
+        def __init__(self) -> None:
+            super().__init__()
+            self.evaluate_calls = 0
+
+        async def evaluate(self, _script: str) -> object:
+            self.evaluate_calls += 1
+            return {
+                "found": True,
+                "headers": ["Course name", "Grade"],
+                "items": [{"course_id": 1073, "course_name": "CS115", "grade": "27.00"}],
+            }
+
+    page = _OverviewPage()
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        page=page,
+    )
+    result = await service.grades(None)
+    assert result["report"] == "overview"
+    assert result["items"] == [{"course_id": 1073, "course_name": "CS115", "grade": "27.00"}]
+    assert page.url == "https://courses.example.test/grade/report/overview/index.php"
+
+
+@pytest.mark.asyncio
+async def test_browser_quiz_info_includes_attempts_and_review_links(tmp_path: Path) -> None:
+    class _QuizPage(_Page):
+        async def evaluate(self, script: str) -> object:
+            return {
+                "title": "Midterm",
+                "dates": "Opened: 10 November 2026",
+                "info": {"Attempts allowed": "1"},
+                "summary": {"Status": "Finished", "Grade": "10.00 out of 10.00 (100%)"},
+                "attempts": [{
+                    "label": "Attempt 1",
+                    "summary": {"Status": "Finished", "Grade": "10.00 out of 10.00 (100%)"},
+                    "review_url": "https://courses.example.test/mod/quiz/review.php?attempt=166101&cmid=25205",
+                }],
+                "reviewLinks": [{
+                    "name": "Review",
+                    "href": "https://courses.example.test/mod/quiz/review.php?attempt=166101&cmid=25205",
+                }],
+                "finalGrade": "Your final grade for this quiz is 10.00/10.00.",
+            }
+
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        page=_QuizPage(),
+    )
+    result = await service.quiz_info("https://courses.example.test/mod/quiz/view.php?id=25205")
+    assert result["attempts"][0]["label"] == "Attempt 1"
+    assert result["attempts"][0]["review_url"].endswith("/mod/quiz/review.php?attempt=166101&cmid=25205")
+    assert result["review_url"].endswith("/mod/quiz/review.php?attempt=166101&cmid=25205")
+    assert "final grade" in result["final_grade"]
+
+
+@pytest.mark.asyncio
+async def test_browser_forum_discovery_lists_all_forums_and_prefers_announcements(tmp_path: Path) -> None:
+    class _ForumCoursePage(_Page):
+        def __init__(self) -> None:
+            super().__init__()
+            self.current = ""
+            self.forum_links = [
+                {"name": "General chat", "href": "https://courses.example.test/mod/forum/view.php?id=10"},
+                {"name": "C\u00e1c th\u00f4ng b\u00e1o", "href": "https://courses.example.test/mod/forum/view.php?id=11"},
+            ]
+            self.forum_urls_visited: list[str] = []
+
+        async def goto(self, url: str, **_: object) -> None:
+            self.url = url
+            if "/mod/forum/view.php" in url:
+                self.forum_urls_visited.append(url)
+                self.current = url
+
+        async def evaluate(self, script: str) -> object:
+            if "discussion-list" in script:
+                return [{
+                    "title": "Top notice",
+                    "href": "https://courses.example.test/mod/forum/discuss.php?d=9",
+                    "author_display": "Teacher",
+                    "last_post_display": "",
+                    "posted_at": "",
+                    "replies": "0",
+                }]
+            return {"posts": [], "total": 0}
+
+        def locator(self, selector: str) -> _ModuleLocator:
+            class _Links(_ModuleLocator):
+                async def evaluate_all(self, _script: str) -> list[dict[str, str]]:
+                    return self_rows
+            if 'a[href*="/mod/forum/view.php?id="]' in selector:
+                self_rows = self.forum_links
+                return _Links([])
+            return _ModuleLocator([])
+
+    page = _ForumCoursePage()
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        page=page,
+    )
+    forums = await service.list_forums(976)
+    assert [item["url"].rsplit("=", 1)[1] for item in forums["forums"]] == ["10", "11"]
+    discussions = await service.forum_discussions(976, include_posts=False)
+    assert page.forum_urls_visited == ["https://courses.example.test/mod/forum/view.php?id=11"]
+    assert discussions["forum_url"].endswith("id=11")
+

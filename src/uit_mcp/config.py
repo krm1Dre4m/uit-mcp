@@ -22,6 +22,8 @@ class Settings(BaseModel):
     timeout_seconds: float = Field(default=20.0, gt=0, le=120)
     headless: bool = True
     submission_enabled: bool = False
+    submission_root: Path | None = None
+    quiz_enabled: bool = False
 
     @field_validator("base_url")
     @classmethod
@@ -61,6 +63,8 @@ class Settings(BaseModel):
             timeout_seconds=timeout,
             headless=os.getenv("UIT_MCP_HEADLESS", "true"),
             submission_enabled=os.getenv("UIT_MCP_ENABLE_SUBMISSIONS", "false").casefold() == "true",
+            submission_root=Path(os.environ["UIT_MCP_SUBMISSION_ROOT"]) if os.getenv("UIT_MCP_SUBMISSION_ROOT") else None,
+            quiz_enabled=os.getenv("UIT_MCP_ENABLE_QUIZ_WRITES", "false").casefold() == "true",
         )
 
     def ensure_auth_state_parent(self) -> Path:
