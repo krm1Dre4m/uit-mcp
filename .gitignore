@@ -47,3 +47,6 @@ storage/
 .site-work/
 plugins/
 site.tar.gz
+
+# Local agent instructions
+/AGENTS.md
