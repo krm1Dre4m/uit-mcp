@@ -1,5 +1,6 @@
 ﻿from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -769,4 +770,48 @@ async def test_browser_notifications_and_messages_are_bounded_read_only(tmp_path
     assert messages["conversations"][0]["conversation_id"] == "918"
     assert any("not rendered" in warning for warning in messages["warnings"])
 
+@pytest.mark.asyncio
+async def test_browser_resource_content_reports_direct_download_metadata(tmp_path: Path) -> None:
+    class _DirectDownloadPage(_Page):
+        def __init__(self) -> None:
+            super().__init__()
+            self.handlers: dict[str, object] = {}
+            self.removed: list[str] = []
+
+        def on(self, event: str, handler: object) -> None:
+            self.handlers[event] = handler
+
+        def remove_listener(self, event: str, handler: object) -> None:
+            self.removed.append(event)
+
+        async def goto(self, url: str, **_: object) -> None:
+            download = type("_DownloadMeta", (), {
+                "url": "https://courses.example.test/pluginfile.php/89757/mod_resource/content/4/template.docx",
+                "suggested_filename": "template.docx",
+            })()
+            asyncio.get_running_loop().call_later(0.01, self.handlers["download"], download)
+            raise PlaywrightError("Download is starting")
+
+    page = _DirectDownloadPage()
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        page=page,
+    )
+    result = await service.resource_content("https://courses.example.test/mod/resource/view.php?id=21247")
+    assert result["title"] == "template.docx"
+    assert result["files"][0]["name"] == "template.docx"
+    assert result["files"][0]["path"] == "/pluginfile.php/89757/mod_resource/content/4/template.docx"
+    assert any("directly to a download" in warning for warning in result["warnings"])
+    assert page.removed == ["download"]
+    assert not any(path.suffix == ".docx" for path in tmp_path.rglob("*"))
+
+
+def test_browser_inline_scripts_do_not_double_escape_regexes() -> None:
+    source = (Path(__file__).resolve().parents[1] / "src" / "uit_mcp" / "browser_deadlines.py").read_text(encoding="utf-8")
+    for token in (r"/\\b", r"/\\d", r"/\\s", r"/\\w"):
+        assert token not in source
+    assert "folderTree.closest('[data-activityname]" in source
+    assert "contentRoot.querySelectorAll('a[href" in source
+    assert "node.querySelector('strong')" in source
+    assert "node.querySelector('[data-region=\"unread-count\"]')" in source
 

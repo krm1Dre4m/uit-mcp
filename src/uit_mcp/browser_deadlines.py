@@ -888,7 +888,7 @@ class BrowserDeadlineService:
                     const href = link ? (link.href || link.getAttribute('href') || '') : '';
                     const nameAttr = (item.querySelector('.activity-item')?.getAttribute('data-activityname') || link?.getAttribute('data-activityname') || '').trim();
                     const name = nameAttr || ((link?.innerText || '').trim());
-                    const classes = (item.className || '').split(/\\s+/);
+                    const classes = (item.className || '').split(/\s+/);
                     const modMatch = classes.map(c => /^modtype_(.+)$/.exec(c)).find(Boolean);
                     let modType = modMatch ? modMatch[1] : '';
                     if (!modType) {
@@ -1631,7 +1631,7 @@ class BrowserDeadlineService:
                         const input = a.querySelector('input');
                         const marker = [...a.querySelectorAll('[title], [aria-label]')]
                             .map(n => clean(n.getAttribute('title')) + ' ' + clean(n.getAttribute('aria-label'))).join(' ');
-                        const correct = /\\bcorrect\\b/i.test(a.className || '') || /\\bcorrect\\b/i.test(marker);
+                        const correct = /\bcorrect\b/i.test(a.className || '') || /\bcorrect\b/i.test(marker);
                         return {
                             text: clean(a.innerText).slice(0, 4000),
                             selected: !!(input && input.checked),
@@ -1732,7 +1732,50 @@ class BrowserDeadlineService:
             await self.start()
             assert self._page is not None
             page = self._page
-            await self._goto_academic_page(page, clean_url)
+            download_meta: dict[str, str] = {}
+
+            def _remember_download(download: object) -> None:
+                download_meta["url"] = str(getattr(download, "url", "") or "")
+                download_meta["filename"] = str(getattr(download, "suggested_filename", "") or "")
+
+            listen_for_download = activity_type == "resource" and hasattr(page, "on")
+            if listen_for_download:
+                page.on("download", _remember_download)
+            try:
+                await page.goto(clean_url, wait_until="domcontentloaded", timeout=int(self.settings.timeout_seconds * 1000))
+            except PlaywrightTimeoutError:
+                raise BrowserRenderingError("Moodle activity page navigation timed out") from None
+            except PlaywrightError:
+                if not download_meta.get("url"):
+                    await asyncio.sleep(0.25)
+                if not download_meta.get("url"):
+                    raise BrowserRenderingError("Moodle activity page navigation failed") from None
+            finally:
+                remover = getattr(page, "remove_listener", None)
+                if listen_for_download and remover is not None:
+                    remover("download", _remember_download)
+            if download_meta.get("url"):
+                warnings: list[str] = ["Moodle streamed this resource directly to a download; no rendered activity page was available"]
+                files: list[dict[str, str]] = []
+                try:
+                    saved = _validated_download_url(self.settings.base_url, download_meta["url"])
+                except BrowserExtractionError:
+                    warnings.append("the direct resource download route was omitted because it was not a safe same-origin Moodle file route")
+                else:
+                    name = download_meta.get("filename") or urlsplit(saved).path.rsplit("/", 1)[-1]
+                    files.append({"name": name, "url": saved, "path": urlsplit(saved).path})
+                return {
+                    "url": clean_url,
+                    "activity_type": activity_type,
+                    "title": download_meta.get("filename", ""),
+                    "intro": "",
+                    "text": "",
+                    "links": [],
+                    "files": files,
+                    "chapters": [],
+                    "external_targets": [],
+                    "warnings": warnings,
+                }
             await self._require_authenticated_page(page)
             await self._remember_account(page)
             await self._wait_for_rendered(
@@ -1743,17 +1786,34 @@ class BrowserDeadlineService:
             data = await page.evaluate(r"""() => {
                 const clean = value => (value || '').replace(/\s+/g, ' ').trim();
                 const visible = e => !!e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
-                const title = clean(document.querySelector('h1')?.innerText);
-                const intro = document.querySelector('.activity-description, #intro');
                 const region = document.querySelector('#region-main') || document.body;
-                const bodyNode = region.querySelector('.no-overflow, .box.generalbox, .book_content, .foldertree, .filemanagement') || region;
+                const folderTree = region.querySelector('.foldertree');
+                const bookContent = region.querySelector('.book_content');
+                const urlWork = region.querySelector('.urlworkaround');
+                const resourceWork = region.querySelector('.resourceworkaround');
+                const pageContent = region.querySelector('.no-overflow');
+                let contentRoot = region;
+                if (folderTree) contentRoot = folderTree.closest('[data-activityname], [data-region="activity-card"], .activity') || folderTree.parentElement || region;
+                else if (urlWork) contentRoot = urlWork.closest('[data-activityname], [data-region="activity-card"], .activity') || urlWork.parentElement || region;
+                else if (resourceWork) contentRoot = resourceWork.closest('[data-activityname], [data-region="activity-card"], .activity') || resourceWork.parentElement || region;
+                let bodyNode = null;
+                if (folderTree) bodyNode = folderTree;
+                else if (bookContent) bodyNode = bookContent;
+                else if (urlWork) bodyNode = urlWork;
+                else if (pageContent) bodyNode = pageContent;
+                else if (resourceWork) bodyNode = resourceWork;
+                else bodyNode = region.querySelector('.box.generalbox, .filemanagement') || region;
+                const titleFromActivity = contentRoot?.getAttribute?.('data-activityname') || contentRoot?.querySelector?.('[data-activityname]')?.getAttribute('data-activityname') || '';
+                const title = clean(titleFromActivity || document.querySelector('h1')?.innerText);
+                const introNode = contentRoot === region ? null : contentRoot.querySelector('.activity-description, #intro');
+                const intro = introNode || region.querySelector('.activity-description, #intro');
                 const body = clean(bodyNode?.innerText || '').slice(0, 50000);
-                const links = [...region.querySelectorAll('a[href]')].filter(visible).slice(0, 200).map(a => ({
+                const links = [...contentRoot.querySelectorAll('a[href]')].filter(visible).slice(0, 200).map(a => ({
                     name: clean(a.innerText) || clean(a.getAttribute('title')),
                     href: a.href || a.getAttribute('href') || '',
                 }));
-                const urlTarget = document.querySelector('.urlworkaround a[href], .resourceworkaround a[href], #region-main .urlworkaround a[href]');
-                const files = [...region.querySelectorAll('a[href*="/pluginfile.php/"], a[href*="/webservice/pluginfile.php/"]')]
+                const urlTarget = (urlWork || resourceWork)?.querySelector('a[href]');
+                const files = [...contentRoot.querySelectorAll('a[href*="/pluginfile.php/"], a[href*="/webservice/pluginfile.php/"]')]
                     .filter(visible).slice(0, 200).map(a => ({
                         name: clean(a.innerText) || clean(a.getAttribute('title')),
                         href: a.href || a.getAttribute('href') || '',
@@ -1793,7 +1853,7 @@ class BrowserDeadlineService:
                     continue
                 href = str(item.get("href", "") or "").strip()
                 name = " ".join(str(item.get("name", "")).split())
-                if not href or href.startswith(("javascript:", "mailto:", "tel:")):
+                if not href or href == "#" or href.startswith(("javascript:", "mailto:", "tel:")):
                     continue
                 candidate = urlsplit(urljoin(clean_url, href))
                 if candidate.scheme == "https" and candidate.netloc == activity_origin.netloc:
@@ -1875,7 +1935,7 @@ class BrowserDeadlineService:
                     seen.add(key);
                     items.push({
                         id: id,
-                        unread: /\\bunread\\b/.test(node.className || ''),
+                        unread: /\bunread\b/.test(node.className || ''),
                         message: clean(node.querySelector('.notification-message, .message, .notification-content')?.innerText || node.innerText).slice(0, 4000),
                         timestamp: clean(node.querySelector('.timestamp, time')?.innerText || ''),
                         href: node.querySelector('a[href]')?.href || '',
@@ -1930,13 +1990,13 @@ class BrowserDeadlineService:
                     const id = node.getAttribute('data-conversation-id') || '';
                     if (!id || seen.has(id)) continue;
                     seen.add(id);
-                    const container = node.closest('[data-region="conversation"], .conversation, li, div') || node;
+                    const badge = node.querySelector('[data-region="unread-count"]');
                     conversations.push({
                         conversation_id: id,
                         user_id: node.getAttribute('data-user-id') || '',
-                        name: clean(node.innerText).slice(0, 300),
-                        preview: clean(container.innerText).slice(0, 1000),
-                        unread: /\\bunread\\b/.test(container.className || ''),
+                        name: clean(node.querySelector('strong')?.innerText).slice(0, 300),
+                        preview: clean(node.querySelector('[data-region="last-message"]')?.innerText).slice(0, 1000),
+                        unread: !!badge && !badge.classList.contains('hidden'),
                     });
                 }
                 const messages = [...document.querySelectorAll('[data-region="messages-container"] [data-region="list"] .message, [data-region="message"], .message')]
@@ -1945,7 +2005,7 @@ class BrowserDeadlineService:
                         author: clean(n.querySelector('.user, .author, [data-region="message-author"]')?.innerText).slice(0, 200),
                         timestamp: clean(n.querySelector('time, .timestamp')?.innerText).slice(0, 200),
                     })).filter(m => m.text);
-                const total = clean(document.body?.innerText || '').match(/(\\d+)\\s+total conversations/i);
+                const total = clean(document.body?.innerText || '').match(/(\d+)\s+total conversations/i);
                 return {conversations, messages, total: total ? total[1] : ''};
             }""")
             conversations = []
@@ -2269,8 +2329,8 @@ class BrowserDeadlineService:
             await self._goto_academic_page(page, f"{self.settings.base_url}/course/view.php?id={course_id}")
             await self._require_authenticated_page(page)
             rows = await page.locator('a[href*="/mod/forum/view.php?id="]').evaluate_all(
-                """links => links.map(a => ({
-                    name: ((a.closest('[data-activityname]')?.getAttribute('data-activityname')) || a.getAttribute('data-activityname') || a.innerText || '').replace(/\\s+/g, ' ').trim(),
+                r"""links => links.map(a => ({
+                    name: ((a.closest('[data-activityname]')?.getAttribute('data-activityname')) || a.getAttribute('data-activityname') || a.innerText || '').replace(/\s+/g, ' ').trim(),
                     href: a.href || a.getAttribute('href') || '',
                 }))"""
             )
@@ -2378,7 +2438,7 @@ class BrowserDeadlineService:
                 })
             if not discussions:
                 inline = await page.evaluate(r"""() => {
-                    const clean = value => (value || '').replace(/\\s+/g, ' ').trim();
+                    const clean = value => (value || '').replace(/\s+/g, ' ').trim();
                     const nodes = [...document.querySelectorAll('[data-region="post"], .forumpost, .post-content-container, .posting')];
                     const seen = new Set();
                     for (const node of nodes) {
