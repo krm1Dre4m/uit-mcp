@@ -2,8 +2,6 @@
 
 Một MCP server dành cho [Courses UIT](https://courses.uit.edu.vn), giúp AI tương tác trực tiếp với hệ thống học tập của trường.
 
-Ban đầu mình làm nó để lấy tài liệu và câu hỏi phục vụ cho krmi-archive. Sau đó mở rộng thêm một số chức năng để tiện sử dụng trong quá trình học tại UIT.
-
 ## Tính năng
 
 - **Môn học:** tra cứu môn học, bài tập, deadline và sự kiện trên lịch.
