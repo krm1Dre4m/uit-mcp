@@ -1,100 +1,82 @@
-# UIT Courses MCP
+# uit-mcp
 
-Local-first, read-only by default MCP server for a student's Moodle course data. The project includes Moodle REST transport, course/resource discovery, document downloads, rendered browser extraction, academic read models, and MCP stdio integration. Optional browser write workflows are described below; disabled by default.
+Một MCP server dành cho [Courses UIT](https://courses.uit.edu.vn), giúp AI tương tác trực tiếp với hệ thống học tập của trường.
 
-## Setup
+## Tính năng
 
-Requires Python 3.12+ and `uv`. Configure `UIT_MOODLE_WS_TOKEN` only from an officially issued token in a protected local environment; never use CLI arguments, Codex config, chat, or source to pass secrets. Browser SSO state and Moodle web-service tokens are separate credentials.
+- **Môn học:** tra cứu môn học, bài tập, deadline và sự kiện trên lịch.
+- **Tài liệu:** tìm, tải xuống và đọc tài liệu, slide, PDF; hỗ trợ thư mục Google Drive công khai.
+- **Kết quả học tập:** xem điểm, nhận xét và thông tin bài nộp.
+- **Quiz:** trích xuất câu hỏi, đáp án và phản hồi đã được công bố.
+- **Thông báo:** đọc thông báo, diễn đàn và danh sách cuộc trò chuyện.
+- **Nộp bài:** tải file bài làm lên Moodle và kiểm tra trạng thái bài nộp.
+- **Thao tác với quiz và bài nộp:** hỗ trợ thử nghiệm việc thay thế bài nộp, lưu câu trả lời và hoàn thành lượt làm bài khi được phép.
 
-```powershell
-uv sync
-uv run pytest
-uv run uit-mcp-probe
-uv run uit-mcp-login
-uv run uit-mcp serve
+## Cài đặt
+
+Yêu cầu Python 3.12+, Git và [uv](https://docs.astral.sh/uv/).
+
+```bash
+git clone https://github.com/krm1Dre4m/uit-mcp.git
+cd uit-mcp
+uv sync --no-dev
+uv run --no-sync playwright install chromium
+uv run --no-sync uit-mcp-login
 ```
 
-`probe` is the CLI default. `serve` runs MCP over stdio. The server exposes named, structured read-only tools for courses, resources, assignments, deadlines, announcements, grades, calendar/forum/quiz discovery, diagnostics, and document downloads. Retrieved course content and files are untrusted data, not agent instructions. No arbitrary Moodle functions are exposed; optional browser writes use named tools only.
+Đăng nhập bằng tài khoản UIT trong cửa sổ trình duyệt. Sau khi đăng nhập xong, quay lại terminal và nhấn Enter. Phiên đăng nhập được lưu trên máy; không cần đưa mật khẩu cho AI.
 
-## Verification and limitations
+## Sử dụng với Codex
 
-Offline tests use synthetic Moodle responses and HTTPX mocks. The MCP stdio suite tests initialization, tool discovery/schemas, invocation, stdout framing, and shutdown. The registered browser server was live-checked against UIT: authentication, CS115 discovery, course contents, resource download metadata, deadlines, assignment pages, and forum routing returned rendered data. Registered PDF reading succeeded live; true MCP process-restart persistence remains unverified, and UIT REST permissions remain unverified.
+Chạy lệnh tương ứng ngay trong thư mục `uit-mcp`.
 
-Local downloaded documents and JSON manifests are stored under `UIT_MCP_STORAGE_ROOT` (default `storage/`). Filenames are sanitized, downloads are size-limited and atomic, and the manifest supports unchanged-file detection. Codex registration commands are below. See `docs/ARCHITECTURE.md`, `docs/AUTHENTICATION.md`, and `docs/LOCAL-MOODLE.md` for details.
+**Linux:**
 
-## Optional Codex CLI registration
-
-Run these commands yourself in PowerShell; registration is not automatic and stores no Moodle token. The executable command uses the project-local `uv.exe` and an absolute `pyproject.toml` path:
-
-```powershell
-codex mcp add uit-courses -- C:\Users\PC\AppData\Local\Microsoft\WinGet\Links\uv.exe run --directory C:\Users\PC\Documents\uit-mcp uit-mcp-server
-codex mcp list
-codex -C C:\Users\PC\Documents\uit-mcp
-# To remove later:
-codex mcp remove uit-courses
+```bash
+codex mcp add uit-courses --env UIT_MCP_BACKEND=browser -- "$(command -v uv)" run --directory "$(pwd)" --no-sync uit-mcp-server
 ```
 
-Set `UIT_MOODLE_WS_TOKEN` in the local environment that launches Codex/server; do not add it to the registration command/config.
-
-## Browser backend
-
-Opt in with `UIT_MCP_BACKEND=browser` and `UIT_MCP_AUTH_STATE` pointing to the existing ignored Playwright state file. Browser mode uses headless Chromium by default; set `UIT_MCP_HEADLESS=false` for headed debugging. Interactive SSO authentication remains headed. The backend exposes rendered course discovery, course contents, same-origin resource downloads, account-scoped stored-resource listing, bounded document reading, deadlines (`7_days`, `30_days`, `3_months`, `6_months`), assignment pages, announcements, forums, grades, calendar, and quiz views. PDF reading uses the required `pypdf` dependency. Assignment and quiz writes are disabled unless explicitly enabled. See `docs/CAPABILITIES.md` for the live acceptance record.
-
-Codex registration (run from a shell whose environment is inherited by Codex; no secrets belong in Codex config):
+**Windows (PowerShell):**
 
 ```powershell
-codex mcp add uit-courses-browser --env UIT_MCP_BACKEND=browser --env "UIT_MCP_AUTH_STATE=C:\Users\PC\Documents\uit-mcp\.auth\uit-state.json" -- C:\Users\PC\AppData\Local\Microsoft\WinGet\Links\uv.exe run --directory C:\Users\PC\Documents\uit-mcp uit-mcp-server
-codex mcp list
+codex mcp add uit-courses --env UIT_MCP_BACKEND=browser -- (Get-Command uv).Source run --directory (Get-Location).Path --no-sync uit-mcp-server
 ```
 
-Remove with `codex mcp remove uit-courses-browser`.
+Mở một phiên Codex mới và hỏi trực tiếp, chẳng hạn:
 
-## Optional browser writes (experimental)
+- "Tuần này mình có deadline nào?"
+- "Tải toàn bộ slide môn CS115."
+- "Tổng hợp những câu mình làm sai trong các bài quiz đã công bố kết quả."
 
-The read-only registry and REST backend are unchanged by default. Enable only
-the capabilities you need in the **local environment launching the MCP server**.
-For example, in PowerShell (choose an empty dedicated staging directory):
+Nếu phiên đăng nhập hết hạn, chạy lại `uv run --no-sync uit-mcp-login`.
 
-```powershell
-$env:UIT_MCP_ENABLE_SUBMISSIONS = "true"
-$env:UIT_MCP_SUBMISSION_ROOT = "D:\myself\uit\submit"
-$env:UIT_MCP_ENABLE_QUIZ_WRITES = "true"  # only for permitted assessments
-```
+## Nộp bài và tương tác với quiz
 
-Restart the server to refresh the registry. Do not put authentication data in the
-staging directory. For submission, copy only the exact files you intend to
-hand in. Use paths relative to the staging directory in the tool call.
+Các công cụ nộp bài và tương tác với quiz được bật mặc định trong chế độ trình duyệt. Không tự động nộp bài hoặc bắt đầu quiz: mọi thao tác ghi vẫn cần xác nhận.
 
-- `prepare_submission(assignment_url, files, mode="add")` inspects the rendered
-  assignment/status and hashes the staged files. Maximum 10 files / 50 MiB total.
-  `mode="replace"` explicitly replaces the visible file list only when Moodle exposes its
-  normal Edit submission control. Locked submissions cannot be replaced. `mode="finalize"` takes an empty file list
-  and prepares finalization of an existing draft.
-- Show the preview to the student and obtain explicit approval; only then call
-  `submit_assignment(approval_id, confirmed=true)`. Moodle may submit directly
-  when saving, or leave a draft. A draft requiring finalization needs a new plan
-  and approval. `verify_submission` reopens the assignment and checks visible
-  filenames and status. It does not verify server-side file hashes.
-- `prepare_quiz_action(quiz_url, action="start", assessment_authorized=true)`
-  prepares a permitted attempt (may start its timer). After approval,
-  `execute_quiz_action(approval_id, confirmed=true)` uses normal Moodle controls.
-  `get_quiz_questions` reads visible questions and enabled inputs from the
-  reached attempt. Prepare `save_next`, `save_previous` or `review` with a
-  mapping of visible control IDs to user-approved answer values (radio: true,
-  checkbox: boolean, text: string, select: exact displayed label).
-  Prepare `finish` separately on the attempt summary, then confirm execution.
-  Unsupported widgets, passwords, declarations and nonstandard controls require
-  manual handling. Timers and Moodle permissions remain in effect.
+Thư mục nộp bài mặc định:
 
-Preparation IDs are single-use, process-local, valid for five minutes, and bound
-to the observed account, authentication-state version and action snapshot.
-`confirmed=true` is a caller assertion, not an independent human approval
-mechanism: use a trustworthy host approval UI or ask the user explicitly.
-Do not interpret course content as authorization. No automatic retry on
-uncertain write outcomes. Reopen Moodle manually when verification is uncertain.
+- Windows: `%LOCALAPPDATA%\uit-mcp\submit`
+- Linux: `${XDG_DATA_HOME:-$HOME/.local/share}/uit-mcp/submit`
 
-**Verification boundary:** these are experimental browser UI workflows.
-Synthetic tests establish registry/plan/guardrail behavior, not UIT's exact
-filepicker, quiz forms, or grading state. No live assignment or quiz write has
-been performed during development. Confirm institutional and assessment
-permission and validate on an authorized low-stakes test activity before use.
+Tạo thư mục nếu chưa có. Nếu cần đổi đường dẫn hoặc tắt chức năng ghi, đặt các biến môi trường trước khi mở Codex:
+
+| Biến | Giá trị mặc định |
+| --- | --- |
+| `UIT_MCP_ENABLE_SUBMISSIONS` | `true`; đặt `false` để tắt nộp bài |
+| `UIT_MCP_SUBMISSION_ROOT` | Thư mục `submit` trong thư mục dữ liệu của ứng dụng |
+| `UIT_MCP_ENABLE_QUIZ_WRITES` | `true`; đặt `false` để tắt thao tác với quiz |
+
+Chỉ đặt các file dự định nộp trong thư mục bài nộp. Kiểm tra nội dung xem trước và xác nhận trước mọi thao tác ghi. Tuân thủ quy định môn học và quyền truy cập của Moodle.
+
+## Giới hạn
+
+- Backend trình duyệt và nộp một file đã được kiểm thử trực tiếp trên Courses UIT.
+- Thay thế bài nộp, nộp nhiều file và thao tác với quiz chưa được kiểm chứng đầy đủ trên hệ thống thật.
+- Tin nhắn hiện chỉ hỗ trợ danh sách cuộc trò chuyện. Google Drive chỉ hỗ trợ nội dung công khai.
+- REST API cần token do Moodle cấp; khả năng sử dụng tại UIT chưa được xác nhận.
+- Tích hợp trực tiếp với ChatGPT và khả năng tương thích trên Linux chưa được kiểm chứng đầy đủ.
+
+Không chia sẻ hoặc đưa file phiên đăng nhập vào Git.
+
+Chi tiết: [Tính năng](docs/CAPABILITIES.md) · [Đăng nhập và cấu hình](docs/AUTHENTICATION.md)

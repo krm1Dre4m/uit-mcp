@@ -1,4 +1,4 @@
-﻿"""Synthetic, offline checks for opt-in and prepared browser write workflows."""
+﻿"""Synthetic, offline checks for prepared browser write workflows."""
 from __future__ import annotations
 
 import asyncio
@@ -313,20 +313,38 @@ class BrowserWriteTests(unittest.IsolatedAsyncioTestCase):
                 canonical(BASE, url, "/mod/assign/view.php")
 
     async def test_disabled_service_refuses_before_browser_start(self):
-        service = BrowserDeadlineService(Settings(base_url=BASE, backend_mode="browser"))
+        service = BrowserDeadlineService(Settings(base_url=BASE, backend_mode="browser", submission_enabled=False, quiz_enabled=False))
         service.start = AsyncMock()
         writes = BrowserWriteService(service)
         with self.assertRaises(Exception):
             await writes.prepare_submission(ASSIGN, ["report.pdf"])
         service.start.assert_not_awaited()
 
-    async def test_registry_default_and_opt_in(self):
+    def test_settings_default_enabled_and_local_submission_root(self):
+        from unittest.mock import patch
+        with patch.dict("os.environ", {"UIT_MCP_DATA_DIR": str(self.root)}, clear=True):
+            for settings in (Settings(), Settings.from_env()):
+                self.assertTrue(settings.submission_enabled)
+                self.assertTrue(settings.quiz_enabled)
+                self.assertEqual(settings.submission_root, self.root / "submit")
+        with patch.dict("os.environ", {
+            "UIT_MCP_DATA_DIR": str(self.root),
+            "UIT_MCP_ENABLE_SUBMISSIONS": "false",
+            "UIT_MCP_ENABLE_QUIZ_WRITES": "false",
+            "UIT_MCP_SUBMISSION_ROOT": str(self.root / "custom"),
+        }, clear=True):
+            settings = Settings.from_env()
+            self.assertFalse(settings.submission_enabled)
+            self.assertFalse(settings.quiz_enabled)
+            self.assertEqual(settings.submission_root, self.root / "custom")
+
+    async def test_registry_default_and_opt_out(self):
         expected = {"prepare_submission", "submit_assignment", "verify_submission",
                     "prepare_quiz_action", "execute_quiz_action", "get_quiz_questions"}
         baseline_names = None
         for enabled in (False, True):
             server = build_mcp_server(settings=Settings(base_url=BASE, backend_mode="browser",
-                                      storage_root=self.root, submission_enabled=enabled, quiz_enabled=enabled))
+                                      storage_root=self.root, **({} if enabled else {"submission_enabled": False, "quiz_enabled": False})))
             async with create_connected_server_and_client_session(server) as session:
                 await session.initialize()
                 tools = (await session.list_tools()).tools

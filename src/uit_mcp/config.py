@@ -21,9 +21,9 @@ class Settings(BaseModel):
     storage_root: Path = Field(default=Path("storage"))
     timeout_seconds: float = Field(default=20.0, gt=0, le=120)
     headless: bool = True
-    submission_enabled: bool = False
-    submission_root: Path | None = None
-    quiz_enabled: bool = False
+    submission_enabled: bool = True
+    submission_root: Path | None = Field(default_factory=lambda: Settings._user_data_root() / "submit")
+    quiz_enabled: bool = True
 
     @field_validator("base_url")
     @classmethod
@@ -62,9 +62,9 @@ class Settings(BaseModel):
             storage_root=Path(os.getenv("UIT_MCP_STORAGE_ROOT", str(cls._user_data_root() / "storage"))),
             timeout_seconds=timeout,
             headless=os.getenv("UIT_MCP_HEADLESS", "true"),
-            submission_enabled=os.getenv("UIT_MCP_ENABLE_SUBMISSIONS", "false").casefold() == "true",
-            submission_root=Path(os.environ["UIT_MCP_SUBMISSION_ROOT"]) if os.getenv("UIT_MCP_SUBMISSION_ROOT") else None,
-            quiz_enabled=os.getenv("UIT_MCP_ENABLE_QUIZ_WRITES", "false").casefold() == "true",
+            submission_enabled=os.getenv("UIT_MCP_ENABLE_SUBMISSIONS", "true").casefold() == "true",
+            submission_root=Path(os.getenv("UIT_MCP_SUBMISSION_ROOT") or str(cls._user_data_root() / "submit")),
+            quiz_enabled=os.getenv("UIT_MCP_ENABLE_QUIZ_WRITES", "true").casefold() == "true",
         )
 
     def ensure_auth_state_parent(self) -> Path:

@@ -1,74 +1,73 @@
-# Capability matrix
+# Tính năng
 
-Live audit date: 2026-12-17. Source of truth for live status is the authenticated browser backend (`UIT_MCP_BACKEND=browser`); REST/direct Moodle web-service paths were not live-tested and have no UIT token acceptance claim. All live reads were read-only. No new live submission, replacement, removal, quiz start, save, or finalization was performed during this audit.
+Các tính năng chính sử dụng chế độ trình duyệt (`UIT_MCP_BACKEND=browser`), với phiên đăng nhập UIT của người dùng.
 
-## Browser tools (registered)
+## Môn học và tài liệu
 
-| Tool | Classification | Evidence / remaining limit |
-|---|---|---|
-| `get_deadlines` | Implemented and live-verified | All four native dashboard ranges returned data: `7_days` 1, `30_days`/`3_months`/`6_months` 5 each on 2026-12-17. |
-| `list_courses` | Implemented and live-verified | Returned all 10 visible courses with ids. |
-| `search_courses` | Implemented but incomplete | Live course list works; matching is case-insensitive substring on `full_name` only (no short name/code search). |
-| `get_course_contents` | Implemented but incomplete | Live sections/activities/ids/URLs extracted across courses. Does not include section summaries, labels, external URL targets, page prose, folder files, or completion state. IT005 direct `mod_folder` file link and IT002 labels appear as `unknown`/`other` with warnings. |
-| `find_resources` | Implemented and live-verified | Works over live course contents with filters; inherits `get_course_contents` metadata limits. |
-| `download_resource` | Implemented and live-verified | Previous live PDF verification remains valid; accepts validated same-origin Moodle resource/pluginfile routes and follows only same-origin redirects. External `mod/url` targets (Web, HackerRank, Google Drive) are deliberately not followed. |
-| `download_resources` | Implemented but live-unverified | Bounded batch path has offline coverage; only individual resource download was live-verified. |
-| `read_resource` / `read_resources` | Implemented and live-verified | Previously verified PDF reading and bounded stored-document reading; batch path has offline coverage only. |
-| `list_stored_resources` | Implemented and live-verified | Account-scoped storage listing has live and offline coverage. |
-| `discover_google_drive_folder` | Implemented but live-unverified | Public/anonymous Google Drive service only; historically live-checked public IT005 folder but not re-run in this audit. Private folders require browser/account permission and are unverified. |
-| `download_google_drive_folder` | Implemented but live-unverified | Same public-only limit; not re-run in this audit. |
-| `get_assignment` | Implemented and live-verified | Requirements, dates, status rows, intro attachments, and multi-file submission entries extracted live (verified 4 separate files on IT005 assignment 22838 and 2 on SS003 assignment 21134). Now also returns structured `feedback`, `rubric`, `comments`, and `online_text`; populated feedback/rubric/online-text extraction is **implemented but live-unverified** because observed assignments (including 27198) were ungraded and had no populated rubric/feedback. |
-| `get_assignment_attachments` | Implemented and live-verified | Returns validated same-origin intro attachments and warns on omitted external links. |
-| `get_submission_status` | Implemented and live-verified | Returns normalized status (`submitted`, `draft`, `not_submitted`, `unknown`) from the visible status row. |
-| `get_assignment_feedback` | Implemented but live-unverified | Returns structured grading status/rows, visible feedback text, rubric criteria, comments, and online-text status/body extracted from rendered assignment markup. Observed submissions were ungraded; no populated rubric/annotated-feedback sample was live-observed, so populated extraction is offline-tested only. |
-| `get_grades` | Implemented and live-verified | Per-course grade table live-verified (CS115 27/30, SS010 10/10, SS003 10/10, competition 9.5/10). `course_id=None` now reads the live grade overview report with course totals instead of the missing-parameter error. |
-| `get_calendar` | Implemented and live-verified | Month view returned 15 events across all courses and 5 for IT007; course filter is applied in the calendar URL. |
-| `list_forums` | Implemented and live-verified | Now enumerates all visible forum activities with names (verified SS003: `C?c th?ng b?o` and `TH?NG B?O V? T?I LI?U H?C T?P M?N T? T??NG H? CH? MINH`). |
-| `get_forum_discussions` | Implemented and live-verified | Lists parsed discussion rows and bounded posts (verified IT002 4 discussions, CS115 1). Selects the announcement/news-named forum first, otherwise first visible forum; standalone inline pages without discussion rows are handled narrowly, while general forum reply/subscribe/create actions are absent. |
-| `get_announcements` | Implemented and live-verified | Uses the selected announcements/news forum and returns discussion titles/bodies; SS003's separate `TH?NG B?O V? T?I LI?U...` forum is listed by `list_forums` but not aggregated by this tool. |
-| `list_quizzes` | Implemented and live-verified | Returns quiz activities from course contents. |
-| `get_quiz_info` | Implemented and live-verified | Live quiz pages verified (attempts allowed, limits, grading method, final grade, per-attempt summaries, and same-origin Review URLs). Quiz attempts were not started or modified. |
-| `get_quiz_review` | Implemented and live-verified | Live-verified on released review pages for attempts 166101 (25 questions), 150499 (30), 172610 (20), and 15035 (20): title, summary, per-question text/type, selected answers, released correct-answer text/answers, state, grade, and feedback match the rendered page. Attempt 150499 correctly returned no released answer feedback with a warning. Never starts or modifies attempts. Unsupported-widget warnings remain offline-tested (all live samples were `multichoice`). |
-| `get_resource_content` | Implemented and live-verified (page/folder/url/resource); `mod/book` live-unverified | Live-verified page 12993 (title `TB1: N?i dung m?n h?c` and full prose), folder 21246 (`T?I LI?U TH?C H?NH`, 11 scoped files, no site-wide links), URL targets 16115/21580/9867 (external metadata only, never fetched), and direct-download resource 21247 (`.docx` metadata returned without saving the file). `mod/book` has offline coverage only because no visible book activity exists for this account. |
-| `get_notifications` | Implemented and live-verified | Live page returned `count_display`/`unread_count` 6 with 6 unread items matching the rendered page (20 total items extracted) without marking notifications read. |
-| `get_messages` | Implemented and live-verified (conversation overview only) | Live `/message/index.php` returned `total_display` 1 and the visible conversation (id 918, `?o?n Minh Kh?i`, no preview/unread badge) without sending or marking read. Message bodies are not rendered by the site and the extractor returns an explicit warning. |
-| `get_auth_status` | Implemented and live-verified | Live `connected`/authenticated status returned from `/my/`; missing/expired/failed paths are covered by offline tests, not live expiry testing. Reauthentication requires interactive `uit-mcp-login`. |
-| `get_capabilities` | Implemented and live-verified | Reports backend, read-only state, write feature flags, and deadline filters. |
-| `get_server_status` | Implemented and live-verified | Reports process identity, source/schema fingerprints, auth-state presence, and storage availability. |
+| Công cụ | Chức năng |
+| --- | --- |
+| `list_courses`, `search_courses` | Liệt kê và tìm môn học đã đăng ký. |
+| `get_course_contents` | Xem các phần và hoạt động trong môn học. |
+| `find_resources` | Tìm tài liệu theo môn học, phần, tên hoặc loại hoạt động. |
+| `get_resource_content` | Đọc nội dung trang, thư mục, sách hoặc thông tin liên kết. |
+| `download_resource`, `download_resources` | Tải một hoặc nhiều tài liệu Moodle. |
+| `read_resource`, `read_resources` | Trích xuất nội dung tài liệu đã tải (PDF, TXT, DOCX, PPTX...). |
+| `list_stored_resources` | Xem danh sách tài liệu lưu trên máy. |
+| `discover_google_drive_folder`, `download_google_drive_folder` | Liệt kê và tải tài liệu trong thư mục Google Drive công khai. |
 
-## Opt-in browser write tools (disabled by default)
+## Bài tập và kết quả học tập
 
-| Tool | Classification | Evidence / remaining limit |
-|---|---|---|
-| `prepare_submission` / `submit_assignment` / `verify_submission` | Implemented and live-verified (single-file add only) | One confirmed add to HDH IT007 `Th?c h?nh Lab6 - L?p 2` (assignment 27198) completed with user approval and verified as submitted. Replacement/removal, multiple-file add, online text, draft finalization, and locked/expired assignment handling are live-unverified. |
-| `prepare_quiz_action` / `execute_quiz_action` / `get_quiz_questions` | Implemented but live-unverified | Synthetic workflow tests only; no attempt was started or modified live. Unsupported question widgets are now reported in `unsupported_widgets` / `warnings` and remain non-actionable; no cross-process resume. |
+| Công cụ | Chức năng |
+| --- | --- |
+| `get_deadlines` | Xem deadline trong 7 ngày, 30 ngày, 3 tháng hoặc 6 tháng. |
+| `get_calendar` | Xem lịch học tập của tất cả hoặc từng môn. |
+| `get_assignment` | Xem đề bài, thời hạn, yêu cầu và thông tin bài nộp. |
+| `get_assignment_attachments` | Liệt kê file đính kèm trong đề bài. |
+| `get_submission_status` | Kiểm tra trạng thái bài nộp. |
+| `get_assignment_feedback` | Xem nhận xét, rubric, điểm và nội dung bài nộp trực tuyến nếu có. |
+| `get_grades` | Xem điểm từng môn hoặc tổng quan kết quả học tập. |
+| `prepare_submission`, `submit_assignment`, `verify_submission` | Chuẩn bị, thực hiện và kiểm tra việc nộp file. |
 
-## Missing capabilities / restricted behavior (normal Moodle UI observed)
+## Quiz
 
-- **Missing**: assignment online-text submission writes, assignment comments posting workflow, cross-process quiz resume, external `mod/url` target downloads (metadata only by design; including Google Drive links), forum write actions (post/reply/subscribe), and rendered message-body conversation loading where Moodle does not render it. Released quiz review reading, page/folder/url/resource content extraction, notifications, and messages overview are now live-verified; `mod/book` content and populated assignment feedback/rubric/online-text *reading* remain live-unverified.
-- **Restricted by Moodle/account permissions**: private Google Drive folders and any activity/form not visible to this student account; overdue/closed assignment edits are enforced by Moodle (locked pages were not bypassed). SS010/SS003 quizzes showed no attempts remaining; no restriction bypass was attempted.
-- **Live-unverified**: REST web-service tools (`list_enrolled_courses`, `get_course_contents`, `get_assignments`, `get_deadlines`, `get_announcements`, `get_grades`, `download_course_documents`) due no live token; populated assignment grading feedback/rubric/online text (all visible assignments were ungraded), `mod/book` content, quiz writes, and live session expiry/recovery.
+| Công cụ | Chức năng |
+| --- | --- |
+| `list_quizzes` | Liệt kê quiz trong môn học. |
+| `get_quiz_info` | Xem thời gian, số lượt làm, điểm và kết quả các lượt làm. |
+| `get_quiz_review` | Đọc câu hỏi, câu trả lời, đáp án và phản hồi đã được công bố. |
+| `get_quiz_questions` | Đọc các câu hỏi và trường trả lời của lượt làm hiện tại. |
+| `prepare_quiz_action`, `execute_quiz_action` | Chuẩn bị và thực hiện thao tác bắt đầu, lưu câu trả lời, chuyển trang, xem lại hoặc kết thúc lượt làm. |
 
-## REST tools
+## Thông báo và diễn đàn
 
-| Tool | Classification |
-|---|---|
-| `list_enrolled_courses`, `get_course_contents`, `get_assignments`, `get_deadlines`, `get_announcements`, `get_grades`, `download_course_documents` | Implemented but live-unverified (offline tests only; no live REST token/acceptance). |
+| Công cụ | Chức năng |
+| --- | --- |
+| `get_announcements` | Đọc thông báo của môn học. |
+| `list_forums`, `get_forum_discussions` | Liệt kê diễn đàn, đọc chủ đề và bài đăng. |
+| `get_notifications` | Xem thông báo và trạng thái chưa đọc. |
+| `get_messages` | Xem danh sách cuộc trò chuyện. |
 
-## Deep-link stdio test diagnosis (2026-12-17)
+## Kết nối
 
-The two earlier `tests/test_mcp_stdio.py` failures (`Connection closed` / missing `pydantic`) were **not repository defects**. The tests launch child processes using the active interpreter and project environment; an earlier sandboxed/manual invocation forced Windows Store Python 3.13 with a hand-amended `PYTHONPATH`, so the child could not import installed dependencies. Running `uv run --no-sync pytest -q -p no:cacheprovider tests/test_mcp_stdio.py` in the project environment passes all 4 tests, and the full suite passes. No code change was required.
+| Công cụ | Chức năng |
+| --- | --- |
+| `get_auth_status` | Kiểm tra phiên đăng nhập UIT. |
+| `get_server_status` | Kiểm tra trạng thái, phiên bản và tiến trình MCP. |
+| `get_capabilities` | Xem chế độ hoạt động và các chức năng đang bật. |
 
-## Audit defects fixed in this pass
+## Mức độ kiểm chứng
 
-1. Assignment `submission_files` returned the entire status cell as one object; now returns one named URL/path entry per submitted `pluginfile.php` file, preserving safe same-origin validation and legacy fallback for synthetic status rows.
-2. `get_grades(course_id=None)` requested the user report without an `id` and returned an empty warning; now parses the live grade overview report and returns per-course totals.
-3. `get_quiz_info` omitted attempts/review links; now returns per-attempt summaries, same-origin `review_url`, and `final_grade`.
-4. `list_forums` duplicated `get_forum_discussions`; now lists all visible forums with names. Announcement selection prefers a `th?ng b?o`/announcement/news-named forum.
+Kiểm tra thực tế gần nhất: **17/12/2026**.
 
-## Final v1.0 acceptance fixes (2026-12-17)
+- **Đã kiểm chứng trên Courses UIT:** danh sách môn học, nội dung môn học, deadline, lịch, điểm, thông tin bài tập và file đã nộp, tài liệu PDF, thông báo, diễn đàn, kết quả quiz đã công bố và nộp một file.
+- **Chưa kiểm chứng đầy đủ:** tải và đọc tài liệu hàng loạt, Google Drive công khai (đã kiểm tra trước đó nhưng chưa kiểm tra lại trong đợt cuối), thay thế/xóa/nộp nhiều file, hoàn tất bài nộp nháp, thao tác ghi quiz, sách Moodle, rubric và nhận xét đã được chấm, khôi phục phiên hết hạn.
+- **Giới hạn:** tìm môn học theo tên hiển thị; dữ liệu hoạt động có thể thiếu thông tin tùy giao diện Moodle. Thông báo chỉ lấy từ diễn đàn được chọn, không gộp tất cả diễn đàn. Tin nhắn chỉ có danh sách cuộc trò chuyện. Liên kết ngoài Moodle chỉ trả về thông tin đích; tải Google Drive công khai dùng công cụ riêng.
+- **Chưa hỗ trợ:** nộp bài dạng văn bản trực tuyến, đăng bài/bình luận diễn đàn, gửi tin nhắn, tải thư mục Drive riêng tư, tiếp tục lượt làm quiz qua một tiến trình MCP mới và các loại câu hỏi có giao diện tương tác chưa được hỗ trợ.
 
-5. Double-escaped inline JavaScript regexes (`\b`, `\d`, `\s`) made notifications/messages always report `unread: false`, left message `total_display` empty, and prevented released quiz correct-answer markers from being detected. All were fixed and covered by a source regression assertion.
-6. Folder extraction was scoped to the activity's `.foldertree`/activity wrapper so `get_resource_content` returns the activity title and only that activity's links/files (no course sidebar or site-wide links).
-7. Direct-download `mod/resource` pages (e.g. 21247) now consume Playwright's asynchronous `download` event, validate the same-origin `pluginfile.php` route, and return file metadata with a warning without saving the file.
-8. Message conversation extraction now reads the visible `strong` name, `[data-region="last-message"]` preview, and `[data-region="unread-count"]` badge instead of hidden accessibility text.
+Nộp bài và thao tác quiz được bật mặc định, nhưng các thao tác ghi phải được chuẩn bị và xác nhận trước khi thực hiện. MCP không bỏ qua giới hạn thời gian, số lượt làm hay quyền truy cập do Moodle quy định.
+
+## REST API
+
+Chế độ REST cung cấp 7 công cụ đọc: `list_enrolled_courses`, `get_course_contents`, `get_assignments`, `get_deadlines`, `get_announcements`, `get_grades` và `download_course_documents`.
+
+Các công cụ này đã được kiểm thử offline, nhưng chưa được kiểm chứng trên UIT vì cần token dịch vụ Moodle hợp lệ.

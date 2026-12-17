@@ -1,4 +1,4 @@
-"""Explicit, opt-in Moodle UI writes. No direct write API or arbitrary selectors.
+"""Explicitly confirmed Moodle UI writes. No direct write API or arbitrary selectors.
 
 Plans are short-lived and process-local. A caller must obtain actual user approval
 before passing confirmed=True. The boolean is not independent proof of consent.
