@@ -36,7 +36,7 @@ Live audit date: 2026-12-17. Source of truth for live status is the authenticate
 | `get_capabilities` | Implemented and live-verified | Reports backend, read-only state, write feature flags, and deadline filters. |
 | `get_server_status` | Implemented and live-verified | Reports process identity, source/schema fingerprints, auth-state presence, and storage availability. |
 
-## Opt-in browser write tools (disabled by default)
+## Browser write tools (enabled by default; actions require explicit approval)
 
 | Tool | Classification | Evidence / remaining limit |
 |---|---|---|

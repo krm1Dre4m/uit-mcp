@@ -19,7 +19,7 @@ Assignments, assignment due events, news-forum discussion metadata, and grades a
 The REST and browser surfaces use the existing services; no arbitrary Moodle calls or writes. SDK in-memory tests and real subprocess stdio integration cover initialization, tool listing/schema, invocation, stdout protocol framing, stderr, and graceful shutdown. Registered browser acceptance covered authenticated status, CS115 discovery and contents, resource download metadata, deadlines, assignment pages, and forum routing. PDF text extraction still needs a refreshed registered process after adding the required `pypdf` dependency.
 
 ## M6 ? Controlled assignment submission
-Not implemented. Requires separate user approval, policy review, preview, explicit confirmation, idempotency and verification. Do not start automatically.
+Implemented for browser mode. Single-file submission is live-verified; remaining write variants are documented in CAPABILITIES.md. Tools are enabled by default, but every write requires user approval and verification. Do not start automatically.
 
 ## M7 ? Optional scheduling/notifications
 Not implemented. Requires separate approval and opt-in design.
@@ -36,4 +36,4 @@ Do not add infrastructure, shared cross-process storage, or Moodle writes in thi
 
 ## Browser backend
 
-`UIT_MCP_BACKEND=browser` uses the saved Playwright session for rendered course discovery, course contents, same-origin resource downloads, bounded document reading, deadlines, assignment pages, announcements, forums, grades, calendar, and quizzes. Submission remains disabled. See `docs/CAPABILITIES.md` for the live acceptance record.
+`UIT_MCP_BACKEND=browser` uses the saved Playwright session for rendered course discovery, course contents, same-origin resource downloads, bounded document reading, deadlines, assignment pages, announcements, forums, grades, calendar, and quizzes. Submission and quiz write tools are enabled by default with mandatory action preparation and explicit confirmation. They can be disabled via configuration. See `docs/CAPABILITIES.md` for the live acceptance record.

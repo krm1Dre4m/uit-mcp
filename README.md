@@ -52,13 +52,20 @@ Nếu phiên đăng nhập hết hạn, chạy lại `uv run --no-sync uit-mcp-l
 
 ## Nộp bài và tương tác với quiz
 
-Mặc định, MCP chỉ đọc dữ liệu. Có thể bật các chức năng ghi bằng biến môi trường trước khi mở Codex:
+Các công cụ nộp bài và tương tác với quiz được bật mặc định trong chế độ trình duyệt. Không tự động nộp bài hoặc bắt đầu quiz: mọi thao tác ghi vẫn cần xác nhận.
 
-| Biến | Giá trị |
+Thư mục nộp bài mặc định:
+
+- Windows: `%LOCALAPPDATA%\uit-mcp\submit`
+- Linux: `${XDG_DATA_HOME:-$HOME/.local/share}/uit-mcp/submit`
+
+Tạo thư mục nếu chưa có. Nếu cần đổi đường dẫn hoặc tắt chức năng ghi, đặt các biến môi trường trước khi mở Codex:
+
+| Biến | Giá trị mặc định |
 | --- | --- |
-| `UIT_MCP_ENABLE_SUBMISSIONS` | `true` để bật nộp bài |
-| `UIT_MCP_SUBMISSION_ROOT` | Đường dẫn tuyệt đối đến thư mục chứa file cần nộp |
-| `UIT_MCP_ENABLE_QUIZ_WRITES` | `true` để bật thao tác với quiz được phép |
+| `UIT_MCP_ENABLE_SUBMISSIONS` | `true`; đặt `false` để tắt nộp bài |
+| `UIT_MCP_SUBMISSION_ROOT` | Thư mục `submit` trong thư mục dữ liệu của ứng dụng |
+| `UIT_MCP_ENABLE_QUIZ_WRITES` | `true`; đặt `false` để tắt thao tác với quiz |
 
 Chỉ đặt các file dự định nộp trong thư mục bài nộp. Kiểm tra nội dung xem trước và xác nhận trước mọi thao tác ghi. Tuân thủ quy định môn học và quyền truy cập của Moodle.
 
