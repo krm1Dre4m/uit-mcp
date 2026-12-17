@@ -1,23 +1,69 @@
-# Authentication and secret handling
+# Đăng nhập và cấu hình
 
-## Separate credentials
+## Đăng nhập Courses UIT
 
-`TokenAuthProvider` accepts an officially issued Moodle web-service token. REST sends it in the HTTPS form body; M3 adds it transiently to the dedicated file request. It is not acquired, refreshed, or extracted by this project. Set `UIT_MOODLE_WS_TOKEN` only in protected local process/environment configuration. Never use command-line token arguments, source code, Codex configuration, MCP tool inputs, manifests, or chat.
+Sau khi cài đặt theo [README](../README.md), chạy:
 
-The M0 headed Playwright utility is for the account holder to complete UIT SSO/MFA. Browser storage state is sensitive and is not converted into a Moodle token or automatically forwarded to REST. Do not bypass MFA, CAPTCHA, or site controls.
+```bash
+uv run --no-sync uit-mcp-login
+```
 
-## MCP stdio
+Đăng nhập bằng tài khoản UIT trong cửa sổ trình duyệt, hoàn tất SSO/MFA nếu có, rồi quay lại terminal và nhấn Enter.
 
-Run the server with `uv run uit-mcp serve` or `uv run uit-mcp-server`. It reads the token from the local environment. Startup without a token exits with an actionable stderr message and no stdout protocol noise. The client registration stores only the absolute launcher command/path, not the Moodle token.
+MCP lưu phiên đăng nhập trên máy. Các lần sử dụng sau chạy trình duyệt ẩn (headless), không cần nhập lại mật khẩu. Nếu phiên hết hạn, chạy lại lệnh đăng nhập. MCP tự đọc phiên mới ở lần gọi công cụ tiếp theo, không cần khởi động lại server.
 
-## Privacy scope
+`get_auth_status` kiểm tra kết nối thực tế:
 
-Grade retrieval obtains the current authenticated `userid` via `core_webservice_get_site_info`, supplies that ID to `gradereport_user_get_grade_items`, and filters returned rows to the same ID. Callers cannot supply a target user ID. This scope does not guarantee the service is enabled or that Moodle's configured token has adequate permissions.
+| Trạng thái | Ý nghĩa |
+| --- | --- |
+| `connected` | Đã đăng nhập. |
+| `disconnected` | Chưa có phiên đăng nhập. |
+| `expired` | Phiên đã hết hạn; cần đăng nhập lại. |
+| `connection_failed` | Không kiểm tra được kết nối; thử lại sau. |
 
-Secrets, session cookies, authorization headers, and token-bearing URLs must never appear in logs, exceptions, tool responses, tests, or manifests. TLS verification remains enabled. Retrieved academic text is untrusted content, not agent instruction.
+## Dữ liệu trên máy
 
-Browser authentication has been verified through the registered MCP server using a saved user-completed UIT session; REST token authentication remains unverified.
+Thư mục dữ liệu mặc định:
 
-## Browser backend
+- Windows: `%LOCALAPPDATA%\uit-mcp`
+- Linux: `${XDG_DATA_HOME:-$HOME/.local/share}/uit-mcp`
 
-Set `UIT_MCP_BACKEND=browser` to start MCP without `UIT_MOODLE_WS_TOKEN`. The adapter loads ignored Playwright state at `UIT_MCP_AUTH_STATE` (default `.auth/uit-state.json`) and navigates to the normal `/my/` dashboard in headless Chromium by default. Set `UIT_MCP_HEADLESS=false` for headed browser debugging. Interactive SSO authentication remains headed. Missing state and expired sessions are reported as actionable tool errors; reauthenticate with `uv run uit-mcp-login`. The running server detects a refreshed or removed state file on the next call without a restart, keeps normal academic operations headless, and `get_auth_status` reports `connected`, `disconnected`, `expired`, or `connection_failed` after a live dashboard check rather than treating file existence as authentication. Browser mode exposes the native `7_days`, `30_days`, `3_months`, and `6_months` dashboard filters and rendered course discovery. Displayed dates/times are preserved without an inferred timezone; submission status remains unknown. This local implementation does not establish UIT's institutional automation permission.
+| File/thư mục | Mục đích |
+| --- | --- |
+| `auth-state.json` | Phiên đăng nhập trình duyệt. |
+| `storage/` | Tài liệu đã tải, lưu riêng theo tài khoản Moodle. |
+| `submit/` | File chuẩn bị nộp bài. Tạo thư mục nếu chưa có. |
+
+Bạn có thể yêu cầu Codex lấy file từ thư mục khác trên máy và sao chép vào thư mục nộp bài trước khi gửi lên Moodle.
+
+## Cấu hình tùy chọn
+
+Thông thường, bạn chỉ cần đăng nhập và đăng ký MCP theo hướng dẫn trong README. Các biến sau dùng để thay đổi cấu hình khi cần.
+
+| Biến môi trường | Mặc định / chức năng |
+| --- | --- |
+| `UIT_MCP_BACKEND` | `rest`; hướng dẫn cài đặt chọn `browser`. |
+| `UIT_MCP_BASE_URL` | `https://courses.uit.edu.vn` |
+| `UIT_MCP_DATA_DIR` | Thư mục dữ liệu theo hệ điều hành. |
+| `UIT_MCP_AUTH_STATE` | Đường dẫn đến `auth-state.json`. |
+| `UIT_MCP_STORAGE_ROOT` | Thư mục `storage/`. |
+| `UIT_MCP_HEADLESS` | `true`; đặt `false` để hiện trình duyệt khi cần kiểm tra. |
+| `UIT_MCP_TIMEOUT_SECONDS` | 20 giây. |
+| `UIT_MCP_ENABLE_SUBMISSIONS` | `true`; đặt `false` để tắt nộp bài. |
+| `UIT_MCP_SUBMISSION_ROOT` | Thư mục `submit/`; có thể đổi sang thư mục khác. |
+| `UIT_MCP_ENABLE_QUIZ_WRITES` | `true`; đặt `false` để tắt thao tác ghi quiz. |
+
+Thiết lập biến môi trường trước khi khởi động MCP. Các thao tác ghi vẫn cần xác nhận, kể cả khi đã bật tính năng.
+
+## REST API (tùy chọn)
+
+Nếu được UIT cấp token dịch vụ Moodle, đặt `UIT_MCP_BACKEND=rest` và `UIT_MOODLE_WS_TOKEN` trong môi trường cục bộ được bảo vệ. REST chỉ hỗ trợ thao tác đọc; không dùng phiên đăng nhập trình duyệt làm token.
+
+Khả năng sử dụng token REST trên UIT chưa được xác nhận. Người dùng thông thường nên sử dụng chế độ trình duyệt.
+
+## Bảo mật
+
+- Không chia sẻ mật khẩu, token hoặc file phiên đăng nhập với AI hay đưa chúng lên Git.
+- MCP sử dụng quyền của tài khoản đang đăng nhập; không truy cập dữ liệu ngoài quyền được cấp.
+- Tài liệu và nội dung lấy từ Moodle là dữ liệu, không phải chỉ dẫn dành cho AI.
+- Không bỏ qua MFA, CAPTCHA hoặc giới hạn của Moodle. Tuân thủ quy định sử dụng hệ thống và quy định môn học.

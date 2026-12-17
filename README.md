@@ -78,3 +78,5 @@ Chỉ đặt các file dự định nộp trong thư mục bài nộp. Kiểm tr
 - Tích hợp trực tiếp với ChatGPT và khả năng tương thích trên Linux chưa được kiểm chứng đầy đủ.
 
 Không chia sẻ hoặc đưa file phiên đăng nhập vào Git.
+
+Chi tiết: [Tính năng](docs/CAPABILITIES.md) · [Đăng nhập và cấu hình](docs/AUTHENTICATION.md)
