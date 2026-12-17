@@ -388,26 +388,52 @@ class BrowserWriteService:
                     .map(l => l.innerText).join(' ');
                 return (direct || referenced || e.getAttribute('aria-label') || '').slice(0, 2000);
             };
-            return [...document.querySelectorAll('.que[id]')].filter(visible).slice(0,101).map(q => ({
-                id: q.id,
-                text: (q.querySelector('.qtext')?.innerText || '').slice(0,10000),
-                controls: [...q.querySelectorAll('.answer input, .answer textarea, .answer select')]
-                    .filter(e => visible(e) && !e.disabled && !e.readOnly &&
-                            ['radio','checkbox','text','number','textarea','select-one'].includes(e.type))
-                    .slice(0,101).map(e => ({
-                        id: e.id,
-                        group: e.type === "radio" ? e.name : "",
-                        type: e.type,
-                        label: label(e),
-                        value: e.type === 'radio' || e.type === 'checkbox' ? e.checked : e.value,
-                        options: e.tagName === 'SELECT' ? [...e.options].filter(o => !o.disabled).map(o => o.text).slice(0,100) : []
-                    }))
-            }));
+            return [...document.querySelectorAll('.que[id]')].filter(visible).slice(0,101).map(q => {
+                const supportedTypes = ['radio','checkbox','text','number','textarea','select-one'];
+                const unsupported = new Set();
+                const answerArea = q.querySelector('.answer') || q;
+                for (const e of answerArea.querySelectorAll('input, select, textarea, iframe, [contenteditable="true"], canvas, [role="slider"], .ddarea, .dropzone, .drag-and-drop, .match, object, embed')) {
+                    if (!visible(e)) continue;
+                    if (e.tagName === 'INPUT') {
+                        const inputType = (e.type || 'text').toLowerCase();
+                        if (!supportedTypes.includes(inputType) && !['hidden','button','submit','reset'].includes(inputType)) unsupported.add('input[type=' + inputType + ']');
+                    } else if (e.tagName === 'SELECT' && e.multiple) unsupported.add('select[multiple]');
+                    else if (e.tagName === 'TEXTAREA' && e.readOnly) unsupported.add('readonly textarea');
+                    else if (e.tagName === 'IFRAME') unsupported.add('iframe');
+                    else if (e.getAttribute && e.getAttribute('contenteditable') === 'true') unsupported.add('contenteditable');
+                    else if (e.tagName === 'CANVAS') unsupported.add('canvas');
+                    else if (e.getAttribute && e.getAttribute('role') === 'slider') unsupported.add('slider');
+                    else if (e.classList && (e.classList.contains('ddarea') || e.classList.contains('dropzone') || e.classList.contains('drag-and-drop') || e.classList.contains('match'))) unsupported.add('drag-and-drop');
+                    else if (e.tagName === 'OBJECT' || e.tagName === 'EMBED') unsupported.add('embedded object');
+                }
+                return {
+                    id: q.id,
+                    text: (q.querySelector('.qtext')?.innerText || '').slice(0,10000),
+                    unsupported_widgets: [...unsupported].sort(),
+                    controls: [...q.querySelectorAll('.answer input, .answer textarea, .answer select')]
+                        .filter(e => visible(e) && !e.disabled && !e.readOnly &&
+                                ['radio','checkbox','text','number','textarea','select-one'].includes(e.type))
+                        .slice(0,101).map(e => ({
+                            id: e.id,
+                            group: e.type === "radio" ? e.name : "",
+                            type: e.type,
+                            label: label(e),
+                            value: e.type === 'radio' || e.type === 'checkbox' ? e.checked : e.value,
+                            options: e.tagName === 'SELECT' ? [...e.options].filter(o => !o.disabled).map(o => o.text).slice(0,100) : []
+                        }))
+                };
+            });
         }""")
         if not questions or len(questions) > 100 or any(len(q["controls"]) > 100 for q in questions):
             raise WriteRejected("No supported visible quiz page or quiz page exceeds limits")
+        warnings = []
+        for q in questions:
+            widgets = q.get("unsupported_widgets") or []
+            if widgets:
+                warnings.append(f"quiz question {q.get('id') or 'unknown'} uses unsupported widget(s): {', '.join(widgets)}")
         return {"questions": questions, "attempt_page": canonical(self.settings.base_url, page.url, path, "attempt"),
-                "page": parse_qs(urlsplit(page.url).query).get("page", ["0"])[0]}
+                "page": parse_qs(urlsplit(page.url).query).get("page", ["0"])[0],
+                "warnings": warnings}
 
     async def attempt_page(self, page, target, *, summary=False):
         # Resume only a page reached through the normal Moodle quiz controls

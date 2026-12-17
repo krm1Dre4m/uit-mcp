@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 from pathlib import Path
 
@@ -593,4 +593,180 @@ async def test_browser_forum_discovery_lists_all_forums_and_prefers_announcement
     discussions = await service.forum_discussions(976, include_posts=False)
     assert page.forum_urls_visited == ["https://courses.example.test/mod/forum/view.php?id=11"]
     assert discussions["forum_url"].endswith("id=11")
+
+@pytest.mark.asyncio
+async def test_browser_assignment_extracts_structured_feedback_rubric_and_online_text(tmp_path: Path) -> None:
+    class _FeedbackPage(_Page):
+        async def evaluate(self, _script: str) -> object:
+            return {
+                "title": "Lab 6",
+                "dates": "Due: 10 October 2026",
+                "requirements": "Submit report.",
+                "attachmentLinks": [],
+                "statusRows": [
+                    {"label": "Submission status", "value": "Submitted for grading"},
+                    {"label": "Grading status", "value": "Graded"},
+                    {"label": "Online text", "value": "My reflection text"},
+                ],
+                "feedbackNodes": ["Well argued."],
+                "rubricCriteria": [{
+                    "criterion": "Analysis",
+                    "level": "Excellent",
+                    "points": "4/4",
+                    "feedback": "Clear reasoning",
+                }],
+                "commentNodes": ["Teacher: Nice work"],
+                "onlineText": "",
+            }
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        page=_FeedbackPage(),
+    )
+    result = await service.assignment("https://courses.example.test/mod/assign/view.php?id=27198")
+    assert result["feedback"]["grading_status"] == "Graded"
+    assert result["feedback"]["text"] == "Well argued."
+    assert result["rubric"]["present"] is True
+    assert result["rubric"]["criteria"][0]["criterion"] == "Analysis"
+    assert result["comments"] == ["Teacher: Nice work"]
+    assert result["online_text"]["present"] is True
+    assert result["online_text"]["text"] == "My reflection text"
+
+
+@pytest.mark.asyncio
+async def test_browser_quiz_review_extracts_questions_and_rejects_foreign_urls(tmp_path: Path) -> None:
+    class _ReviewPage(_Page):
+        async def evaluate(self, _script: str) -> object:
+            return {
+                "title": "Midterm review",
+                "summary": {"Grade": "10.00 out of 10.00"},
+                "questions": [{
+                    "id": "question-1-24",
+                    "number": "24",
+                    "type": "multichoice",
+                    "text": "Who are the workers?",
+                    "answers": [
+                        {"text": "C?ng nh?n, n?ng d?n.", "selected": True, "correct": True},
+                        {"text": "Landowners", "selected": False, "correct": False},
+                    ],
+                    "right_answer": "The correct answer is: C?ng nh?n, n?ng d?n.",
+                    "feedback": "Well done.",
+                    "general_feedback": "",
+                    "state": "Correct",
+                    "grade": "Mark 0.40 out of 0.40",
+                    "unsupported": [],
+                }],
+            }
+    page = _ReviewPage()
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        page=page,
+    )
+    result = await service.quiz_review("https://courses.example.test/mod/quiz/review.php?attempt=166101&cmid=25205")
+    assert page.url.endswith("/mod/quiz/review.php?attempt=166101&cmid=25205")
+    assert result["summary"]["Grade"] == "10.00 out of 10.00"
+    question = result["questions"][0]
+    assert question["type"] == "multichoice"
+    assert question["selected_answers"] == ["C?ng nh?n, n?ng d?n."]
+    assert question["correct_answers"] == ["C?ng nh?n, n?ng d?n."]
+    assert question["grade"] == "Mark 0.40 out of 0.40"
+    assert question["feedback"] == "Well done."
+    with pytest.raises(BrowserExtractionError):
+        await service.quiz_review("https://elsewhere.example/mod/quiz/review.php?attempt=1")
+    with pytest.raises(BrowserExtractionError):
+        await service.quiz_review("https://courses.example.test/mod/quiz/review.php?attempt=0")
+
+
+@pytest.mark.asyncio
+async def test_browser_resource_content_extracts_page_folder_and_external_url_metadata(tmp_path: Path) -> None:
+    class _ContentPage(_Page):
+        def __init__(self, payload: dict[str, object]) -> None:
+            super().__init__()
+            self.payload = payload
+        async def evaluate(self, _script: str) -> object:
+            return self.payload
+
+    page = _ContentPage({
+        "title": "T?i li?u l? thuy?t",
+        "intro": "Lecture materials",
+        "body": "Read the folder.",
+        "links": [{"name": "Google Drive folder", "href": "https://drive.google.com/drive/folders/abc?usp=drive_link"}],
+        "urlTarget": "https://drive.google.com/drive/folders/abc?usp=drive_link",
+        "files": [],
+        "chapters": [],
+    })
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        page=page,
+    )
+    result = await service.resource_content("https://courses.example.test/mod/url/view.php?id=16115")
+    assert result["activity_type"] == "url"
+    assert result["external_targets"][0]["url"].startswith("https://drive.google.com/")
+    assert result["external_targets"][0]["metadata_only"] is True
+    assert result["warnings"] == []
+
+    folder_page = _ContentPage({
+        "title": "Lab 5",
+        "intro": "",
+        "body": "Files",
+        "links": [],
+        "urlTarget": "",
+        "files": [
+            {"name": "Lab 5.pdf", "href": "https://courses.example.test/pluginfile.php/89756/mod_folder/content/0/Lab%205/Lab%205.pdf?forcedownload=1"},
+            {"name": "Outside", "href": "https://elsewhere.example/file.pdf"},
+        ],
+        "chapters": [],
+    })
+    folder_service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        page=folder_page,
+    )
+    folder = await folder_service.resource_content("https://courses.example.test/mod/folder/view.php?id=21246")
+    assert folder["activity_type"] == "folder"
+    assert [item["name"] for item in folder["files"]] == ["Lab 5.pdf"]
+    assert any("omitted" in warning for warning in folder["warnings"])
+
+    with pytest.raises(BrowserExtractionError):
+        await service.resource_content("https://courses.example.test/mod/quiz/view.php?id=1")
+
+
+@pytest.mark.asyncio
+async def test_browser_notifications_and_messages_are_bounded_read_only(tmp_path: Path) -> None:
+    class _NotificationsPage(_Page):
+        async def evaluate(self, _script: str) -> object:
+            return {
+                "count": "2",
+                "items": [
+                    {"id": "1", "unread": True, "message": "New grade", "timestamp": "now", "href": "https://courses.example.test/grade/"},
+                    {"id": "2", "unread": False, "message": "Reminder", "timestamp": "yesterday", "href": "https://elsewhere.example/x"},
+                ],
+            }
+    page = _NotificationsPage()
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        page=page,
+    )
+    result = await service.notifications()
+    assert result["count_display"] == "2"
+    assert result["unread_count"] == 2
+    assert result["notifications"][0]["message"] == "New grade"
+    assert result["notifications"][1]["url"] == ""
+    assert page.url.endswith("/message/output/popup/notifications.php")
+
+    class _MessagesPage(_Page):
+        async def evaluate(self, _script: str) -> object:
+            return {
+                "total": "3",
+                "conversations": [{"conversation_id": "918", "user_id": "8301", "name": "Teacher", "preview": "Hello", "unread": True}],
+                "messages": [],
+            }
+    message_page = _MessagesPage()
+    message_service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        page=message_page,
+    )
+    messages = await message_service.messages()
+    assert messages["total_display"] == "3"
+    assert messages["conversations"][0]["conversation_id"] == "918"
+    assert any("not rendered" in warning for warning in messages["warnings"])
+
 

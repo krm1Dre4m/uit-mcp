@@ -1,4 +1,4 @@
-"""Synthetic, offline checks for opt-in and prepared browser write workflows."""
+﻿"""Synthetic, offline checks for opt-in and prepared browser write workflows."""
 from __future__ import annotations
 
 import asyncio
@@ -8,6 +8,7 @@ import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 from unittest.mock import AsyncMock
 
 from mcp.shared.memory import create_connected_server_and_client_session
@@ -257,6 +258,31 @@ class BrowserWriteTests(unittest.IsolatedAsyncioTestCase):
         completed = await w.execute_quiz_action(prep["approval_id"], True)
         self.assertTrue(completed["verified_finished"])
 
+    async def test_quiz_snapshot_warns_on_unsupported_widgets(self):
+        class _SnapshotPage:
+            url = BASE + "/mod/quiz/attempt.php?attempt=77&page=0"
+            async def evaluate(self, script):
+                return [{
+                    "id": "question-1",
+                    "text": "Drag the labels",
+                    "unsupported_widgets": ["drag-and-drop"],
+                    "controls": [{"id": "option-1", "group": "q1", "type": "radio", "label": "A", "value": False, "options": []}],
+                }]
+        writes = BrowserWriteService(SimpleNamespace(
+            settings=Settings(base_url=BASE, backend_mode="browser", quiz_enabled=True),
+            _require_authenticated_page=AsyncMock(),
+            _account_scope=lambda: "12",
+            _owns_page=False,
+            _auth_state_signature=lambda: "state",
+            _loaded_auth_signature="state",
+        ))
+        page = _SnapshotPage()
+        with patch.object(writes, "identity", AsyncMock(return_value="12")):
+            snapshot = await writes.quiz_snapshot(page)
+        self.assertEqual(snapshot["questions"][0]["unsupported_widgets"], ["drag-and-drop"])
+        self.assertTrue(any("unsupported widget" in warning for warning in snapshot["warnings"]))
+        self.assertEqual(writes.validate_answers(snapshot, {"option-1": True})["option-1"]["type"], "radio")
+
     def test_upload_confinement_and_caps(self):
         for paths in ([], ["../outside"], ["C:/outside"], ["\\\\host\\outside"], ["report.pdf", "report.pdf"], ["missing"], ["report.pdf:other"]):
             with self.subTest(paths=paths), self.assertRaises(WriteRejected):
@@ -319,3 +345,4 @@ class BrowserWriteTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

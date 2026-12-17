@@ -233,12 +233,17 @@ def build_mcp_server(
             async def get_submission_status(assignment_url: str) -> dict[str, Any]:
                 result = await browser_deadlines.assignment(assignment_url)
                 return {"status": result["submission_status"]}
-            @server.tool(name="get_assignment_feedback", description="Read visible assignment status and grading feedback rows.", annotations=READ_ONLY_ANNOTATIONS)
+            @server.tool(name="get_assignment_feedback", description="Read visible assignment grading feedback, rubric criteria, comments, and online text.", annotations=READ_ONLY_ANNOTATIONS)
             async def get_assignment_feedback(assignment_url: str) -> dict[str, Any]:
                 result = await browser_deadlines.assignment(assignment_url)
-                status = result.get("status_display", {})
-                feedback = {key: value for key, value in status.items() if "feedback" in key or "grading" in key} if isinstance(status, dict) else {}
-                return {"assignment_id": result.get("assignment_id"), "feedback": feedback, "warnings": result.get("warnings", [])}
+                return {
+                    "assignment_id": result.get("assignment_id"),
+                    "feedback": result.get("feedback", {}),
+                    "rubric": result.get("rubric", {"present": False, "criteria": []}),
+                    "comments": result.get("comments", []),
+                    "online_text": result.get("online_text", {"present": False, "text": "", "source": ""}),
+                    "warnings": result.get("warnings", []),
+                }
             @server.tool(name="get_grades", description="Read the authenticated student's structured grade items.", annotations=READ_ONLY_ANNOTATIONS)
             async def get_grades(course_id: int | None = None) -> dict[str, Any]:
                 return _jsonable(await browser_deadlines.grades(course_id))
@@ -260,6 +265,18 @@ def build_mcp_server(
             @server.tool(name="get_quiz_info", description="Read structured quiz information and attempt status.", annotations=READ_ONLY_ANNOTATIONS)
             async def get_quiz_info(quiz_url: str) -> dict[str, Any]:
                 return _jsonable(await browser_deadlines.quiz_info(quiz_url))
+            @server.tool(name="get_quiz_review", description="Read released quiz review questions, selected answers, released correct answers, scores, and feedback.", annotations=READ_ONLY_ANNOTATIONS)
+            async def get_quiz_review(review_url: str) -> dict[str, Any]:
+                return _jsonable(await browser_deadlines.quiz_review(review_url))
+            @server.tool(name="get_resource_content", description="Read visible content from a same-origin Moodle page, book, folder, URL, or resource activity without fetching external targets.", annotations=READ_ONLY_ANNOTATIONS)
+            async def get_resource_content(activity_url: str) -> dict[str, Any]:
+                return _jsonable(await browser_deadlines.resource_content(activity_url))
+            @server.tool(name="get_notifications", description="Read visible Moodle notifications without marking them read.", annotations=READ_ONLY_ANNOTATIONS)
+            async def get_notifications() -> dict[str, Any]:
+                return _jsonable(await browser_deadlines.notifications())
+            @server.tool(name="get_messages", description="Read visible Moodle message conversation overview and any rendered message bodies without sending or marking read.", annotations=READ_ONLY_ANNOTATIONS)
+            async def get_messages() -> dict[str, Any]:
+                return _jsonable(await browser_deadlines.messages())
             @server.tool(name="get_auth_status", description="Verify browser authentication against the rendered Moodle dashboard and report connected, disconnected, expired, or connection_failed state.", annotations=READ_ONLY_ANNOTATIONS)
             async def get_auth_status() -> dict[str, Any]:
                 return {

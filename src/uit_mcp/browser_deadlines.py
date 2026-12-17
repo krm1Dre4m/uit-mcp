@@ -1422,7 +1422,33 @@ class BrowserDeadlineService:
                 const commentLink = [...document.querySelectorAll('a[href*="view.php?id="]')]
                     .map(a => a.href || '')
                     .find(href => /\/mod\/assign\/view\.php\?id=/.test(href) && /comments?/i.test(href) || false) || '';
-                return {title, dates, requirements, attachmentLinks, statusRows, submissionFileLinks, commentLink};
+                const visible = e => !!e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+                const feedbackNodes = [...document.querySelectorAll('.feedback, .feedbackcomments, [data-region="feedback"], .gradingform_rubric .feedback')]
+                    .filter(visible).map(n => clean(n.innerText)).filter(Boolean).slice(0, 50);
+                const rubricCriteria = [];
+                const seenCriteria = new Set();
+                for (const row of [...document.querySelectorAll('.gradingform_rubric tr, .advancedgrading .criterion')].filter(visible)) {
+                    const cells = [...row.querySelectorAll('th, td')].map(c => clean(c.innerText)).filter(Boolean);
+                    if (!cells.length) continue;
+                    const key = cells.join('|').slice(0, 500);
+                    if (seenCriteria.has(key)) continue;
+                    seenCriteria.add(key);
+                    const numeric = cells.find(c => /\d/.test(c) && /(?:\/|out of|mark|point)/i.test(c));
+                    rubricCriteria.push({
+                        criterion: cells[0].slice(0, 2000),
+                        level: cells.length > 1 ? cells[1].slice(0, 200) : '',
+                        points: numeric || '',
+                        feedback: cells.slice(2).join(' ').slice(0, 4000),
+                    });
+                    if (rubricCriteria.length >= 100) break;
+                }
+                const commentNodes = [...document.querySelectorAll('.submissioncomment, [data-region="comment"], .comment')]
+                    .filter(visible).map(n => clean(n.innerText)).filter(Boolean).slice(0, 50);
+                const onlineNodes = [...document.querySelectorAll('.assignsubmission_onlinetext .fullcontent, .assignsubmission_onlinetext')]
+                    .filter(visible).map(n => clean(n.innerText)).filter(Boolean);
+                const onlineText = onlineNodes.join(' ').slice(0, 20000);
+                return {title, dates, requirements, attachmentLinks, statusRows, submissionFileLinks, commentLink,
+                        feedbackNodes, rubricCriteria, commentNodes, onlineText};
             }""")
             warnings: list[str] = []
             attachments: list[dict[str, object]] = []
@@ -1484,6 +1510,39 @@ class BrowserDeadlineService:
                         submission_files.append({"name": row.get("value", "")})
             if not data.get("dates"):
                 warnings.append("assignment dates were not found on the page")
+            feedback_nodes = [str(item).strip()[:10000] for item in (data.get("feedbackNodes") or []) if str(item).strip()]
+            rubric_criteria = []
+            for item in data.get("rubricCriteria") or []:
+                if not isinstance(item, dict):
+                    continue
+                criterion = str(item.get("criterion", "")).strip()
+                if not criterion:
+                    continue
+                rubric_criteria.append({
+                    "criterion": criterion[:2000],
+                    "level": str(item.get("level", "")).strip()[:200],
+                    "points": str(item.get("points", "")).strip()[:200],
+                    "feedback": str(item.get("feedback", "")).strip()[:4000],
+                })
+            comment_texts = [str(item).strip()[:4000] for item in (data.get("commentNodes") or []) if str(item).strip()]
+            submission_comment_display = status_map.get("submission comments", "")
+            if not comment_texts and submission_comment_display and not re.fullmatch(r"comments?\s*\(0\)", submission_comment_display, re.IGNORECASE):
+                comment_texts.append(submission_comment_display[:4000])
+            online_text = str(data.get("onlineText", "") or "").strip()[:20000]
+            online_source = "visible" if online_text else ""
+            if not online_text:
+                for key, value in status_rows.items():
+                    if "online text" in key.casefold() and value.strip():
+                        online_text = value.strip()[:20000]
+                        online_source = "status_row"
+                        break
+            feedback_rows = {
+                key: value for key, value in status_rows.items()
+                if value and any(term in key.casefold() for term in ("feedback", "grading", "grade"))
+            }
+            feedback_text = " ".join(feedback_nodes)[:20000]
+            if not feedback_text and not rubric_criteria:
+                warnings.append("no released grading feedback or rubric was visible on the assignment page")
             return {
                 "assignment_id": assignment_id,
                 "url": clean_url,
@@ -1494,6 +1553,15 @@ class BrowserDeadlineService:
                 "submission_status": submission_status,
                 "status_display": {key: value for key, value in status_rows.items() if value},
                 "submission_files": submission_files,
+                "feedback": {
+                    "grading_status": grading_text,
+                    "rows": feedback_rows,
+                    "text": feedback_text,
+                    "comments": comment_texts,
+                },
+                "rubric": {"present": bool(rubric_criteria), "criteria": rubric_criteria},
+                "comments": comment_texts,
+                "online_text": {"present": bool(online_text), "text": online_text, "source": online_source},
                 "warnings": warnings,
             }
 
@@ -1514,6 +1582,395 @@ class BrowserDeadlineService:
         except PlaywrightError:
             raise BrowserRenderingError("Moodle page navigation failed") from None
 
+
+    async def quiz_review(self, review_url: str) -> dict[str, object]:
+        """Read a released Moodle quiz review page without starting or changing an attempt."""
+        if not isinstance(review_url, str) or not review_url.strip() or review_url.startswith("//") or "\\" in review_url:
+            raise BrowserExtractionError("quiz review URL is invalid")
+        target = urlsplit(urljoin(self.settings.base_url + "/", review_url.strip()))
+        origin = urlsplit(self.settings.base_url)
+        if target.scheme != "https" or target.netloc != origin.netloc or target.path != "/mod/quiz/review.php" or target.fragment:
+            raise BrowserExtractionError("quiz review URL must remain on the configured Moodle origin")
+        query = parse_qs(target.query, keep_blank_values=True)
+        attempt_values = query.get("attempt", [])
+        if len(attempt_values) != 1 or not attempt_values[0].isdigit() or int(attempt_values[0]) <= 0:
+            raise BrowserExtractionError("quiz review URL must identify one Moodle quiz attempt")
+        params = [("attempt", str(int(attempt_values[0])))]
+        cmid_values = query.get("cmid", [])
+        if cmid_values:
+            if len(cmid_values) != 1 or not cmid_values[0].isdigit() or int(cmid_values[0]) <= 0:
+                raise BrowserExtractionError("quiz review course module identifier is invalid")
+            params.append(("cmid", str(int(cmid_values[0]))))
+        clean_url = urlunsplit((target.scheme, target.netloc, target.path, urlencode(params), ""))
+        async with self._lock:
+            await self.start()
+            assert self._page is not None
+            page = self._page
+            await self._goto_academic_page(page, clean_url)
+            await self._require_authenticated_page(page)
+            await self._remember_account(page)
+            await self._wait_for_rendered(
+                page,
+                """() => document.querySelectorAll('.que').length > 0 || !!document.querySelector('h1, .quizreviewsummary')""",
+                int(self.settings.timeout_seconds * 1000),
+            )
+            data = await page.evaluate(r"""() => {
+                const clean = value => (value || '').replace(/\s+/g, ' ').trim();
+                const visible = e => !!e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+                const title = clean(document.querySelector('h1')?.innerText);
+                const summary = {};
+                for (const row of document.querySelectorAll('table.quizreviewsummary tr')) {
+                    const label = clean(row.children[0]?.innerText).replace(/:$/, '');
+                    const value = clean(row.children[1]?.innerText);
+                    if (label && value) summary[label] = value;
+                }
+                const questions = [...document.querySelectorAll('.que')].slice(0, 101).map(q => {
+                    const classes = [...q.classList];
+                    const type = classes.find(c => !['que', 'question', 'clearfix', 'correct', 'incorrect', 'partiallycorrect'].includes(c)) || '';
+                    const answers = [...q.querySelectorAll('.answer .r0, .answer .r1, .answer > div')].filter(visible).slice(0, 100).map(a => {
+                        const input = a.querySelector('input');
+                        const marker = [...a.querySelectorAll('[title], [aria-label]')]
+                            .map(n => clean(n.getAttribute('title')) + ' ' + clean(n.getAttribute('aria-label'))).join(' ');
+                        const correct = /\\bcorrect\\b/i.test(a.className || '') || /\\bcorrect\\b/i.test(marker);
+                        return {
+                            text: clean(a.innerText).slice(0, 4000),
+                            selected: !!(input && input.checked),
+                            correct: correct,
+                        };
+                    });
+                    const right = clean(q.querySelector('.rightanswer')?.innerText);
+                    const feedback = clean(q.querySelector('.feedback')?.innerText);
+                    const general = clean(q.querySelector('.generalfeedback')?.innerText);
+                    const state = clean(q.querySelector('.state')?.innerText);
+                    const grade = clean(q.querySelector('.grade')?.innerText);
+                    const unsupported = [];
+                    if (q.querySelector('iframe')) unsupported.push('iframe');
+                    if (q.querySelector('[contenteditable="true"]')) unsupported.push('contenteditable');
+                    if (q.querySelector('.drag-and-drop, .ddarea, .dropzone, .match, .im-controls')) unsupported.push('interactive widget');
+                    return {
+                        id: q.id || '',
+                        number: clean(q.querySelector('.qno')?.innerText || ''),
+                        type: type,
+                        text: clean(q.querySelector('.qtext')?.innerText).slice(0, 10000),
+                        answers: answers,
+                        right_answer: right.slice(0, 4000),
+                        feedback: feedback.slice(0, 10000),
+                        general_feedback: general.slice(0, 10000),
+                        state: state,
+                        grade: grade,
+                        unsupported: unsupported,
+                    };
+                });
+                return {title, summary, questions};
+            }""")
+            warnings: list[str] = []
+            if not data.get("title"):
+                warnings.append("quiz review title was not found")
+            questions: list[dict[str, object]] = []
+            for item in (data.get("questions") or [])[:100]:
+                if not isinstance(item, dict):
+                    continue
+                answers = [a for a in (item.get("answers") or []) if isinstance(a, dict)]
+                selected = [str(a.get("text", "")).strip() for a in answers if a.get("selected") and str(a.get("text", "")).strip()]
+                correct = [str(a.get("text", "")).strip() for a in answers if a.get("correct") and str(a.get("text", "")).strip()]
+                right_answer = str(item.get("right_answer", "") or "").strip()[:4000]
+                if right_answer:
+                    # Keep the rendered sentence as evidence; correctness is only inferred when Moodle rendered it.
+                    cleaned = re.sub(r"^the correct answer is:\s*", "", right_answer, flags=re.IGNORECASE).strip()
+                    if cleaned:
+                        correct.append(cleaned)
+                unsupported = [str(value) for value in (item.get("unsupported") or []) if str(value)]
+                if unsupported:
+                    warnings.append(f"quiz review question {item.get('number') or item.get('id')} contains unsupported widget markup: {', '.join(dict.fromkeys(unsupported))}")
+                questions.append({
+                    "id": str(item.get("id", "")),
+                    "number": str(item.get("number", "")),
+                    "type": str(item.get("type", "")),
+                    "text": str(item.get("text", ""))[:10000],
+                    "selected_answers": selected,
+                    "correct_answers": list(dict.fromkeys(correct)),
+                    "released_correct_answer_text": right_answer,
+                    "state": str(item.get("state", "")),
+                    "grade": str(item.get("grade", "")),
+                    "feedback": str(item.get("feedback", ""))[:10000],
+                    "general_feedback": str(item.get("general_feedback", ""))[:10000],
+                    "unsupported_widgets": list(dict.fromkeys(unsupported)),
+                })
+            if not questions:
+                warnings.append("no released quiz review questions were extracted from the rendered page")
+            if questions and not any(q["feedback"] or q["general_feedback"] for q in questions):
+                warnings.append("no question feedback was released on this review page")
+            return {
+                "url": clean_url,
+                "title": data.get("title", ""),
+                "summary": data.get("summary", {}),
+                "questions": questions,
+                "warnings": list(dict.fromkeys(warnings)),
+            }
+
+    async def resource_content(self, activity_url: str) -> dict[str, object]:
+        """Read visible content of a same-origin page, book, folder, URL or resource activity."""
+        if not isinstance(activity_url, str) or not activity_url.strip() or activity_url.startswith("//") or "\\" in activity_url:
+            raise BrowserExtractionError("activity URL is invalid")
+        target = urlsplit(urljoin(self.settings.base_url + "/", activity_url.strip()))
+        origin = urlsplit(self.settings.base_url)
+        allowed = {
+            "/mod/page/view.php": "page",
+            "/mod/book/view.php": "book",
+            "/mod/folder/view.php": "folder",
+            "/mod/url/view.php": "url",
+            "/mod/resource/view.php": "resource",
+        }
+        if target.scheme != "https" or target.netloc != origin.netloc or target.path not in allowed or target.fragment:
+            raise BrowserExtractionError("activity URL must be a supported same-origin Moodle activity")
+        values = parse_qs(target.query, keep_blank_values=True).get("id", [])
+        if len(values) != 1 or not values[0].isdigit() or int(values[0]) <= 0:
+            raise BrowserExtractionError("activity URL must identify one Moodle activity")
+        activity_type = allowed[target.path]
+        clean_url = urlunsplit((target.scheme, target.netloc, target.path, f"id={int(values[0])}", ""))
+        async with self._lock:
+            await self.start()
+            assert self._page is not None
+            page = self._page
+            await self._goto_academic_page(page, clean_url)
+            await self._require_authenticated_page(page)
+            await self._remember_account(page)
+            await self._wait_for_rendered(
+                page,
+                """() => !!document.querySelector('h1, #region-main')""",
+                int(self.settings.timeout_seconds * 1000),
+            )
+            data = await page.evaluate(r"""() => {
+                const clean = value => (value || '').replace(/\s+/g, ' ').trim();
+                const visible = e => !!e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+                const title = clean(document.querySelector('h1')?.innerText);
+                const intro = document.querySelector('.activity-description, #intro');
+                const region = document.querySelector('#region-main') || document.body;
+                const bodyNode = region.querySelector('.no-overflow, .box.generalbox, .book_content, .foldertree, .filemanagement') || region;
+                const body = clean(bodyNode?.innerText || '').slice(0, 50000);
+                const links = [...region.querySelectorAll('a[href]')].filter(visible).slice(0, 200).map(a => ({
+                    name: clean(a.innerText) || clean(a.getAttribute('title')),
+                    href: a.href || a.getAttribute('href') || '',
+                }));
+                const urlTarget = document.querySelector('.urlworkaround a[href], .resourceworkaround a[href], #region-main .urlworkaround a[href]');
+                const files = [...region.querySelectorAll('a[href*="/pluginfile.php/"], a[href*="/webservice/pluginfile.php/"]')]
+                    .filter(visible).slice(0, 200).map(a => ({
+                        name: clean(a.innerText) || clean(a.getAttribute('title')),
+                        href: a.href || a.getAttribute('href') || '',
+                    }));
+                const chapters = [...region.querySelectorAll('.book_toc a[href*="chapterid="], .book_toc a[href]')]
+                    .filter(visible).slice(0, 200).map(a => ({
+                        name: clean(a.innerText),
+                        href: a.href || a.getAttribute('href') || '',
+                    }));
+                return {title, intro: clean(intro?.innerText), body, links, urlTarget: urlTarget ? (urlTarget.href || urlTarget.getAttribute('href') || '') : '', files, chapters};
+            }""")
+            warnings: list[str] = []
+            if not data.get("title"):
+                warnings.append("activity title was not found")
+            activity_origin = urlsplit(self.settings.base_url)
+            links: list[dict[str, str]] = []
+            external_targets: list[dict[str, str]] = []
+            files: list[dict[str, str]] = []
+            seen_files: set[str] = set()
+            seen_links: set[str] = set()
+            seen_external: set[str] = set()
+            for item in data.get("files") or []:
+                if not isinstance(item, dict):
+                    continue
+                href = str(item.get("href", "") or "").strip()
+                try:
+                    saved = _validated_download_url(self.settings.base_url, href)
+                except BrowserExtractionError:
+                    warnings.append("a folder/resource file link was omitted because it was not a safe Moodle file route")
+                    continue
+                if saved in seen_files:
+                    continue
+                seen_files.add(saved)
+                files.append({"name": " ".join(str(item.get("name", "")).split()), "url": saved, "path": urlsplit(saved).path})
+            for item in data.get("links") or []:
+                if not isinstance(item, dict):
+                    continue
+                href = str(item.get("href", "") or "").strip()
+                name = " ".join(str(item.get("name", "")).split())
+                if not href or href.startswith(("javascript:", "mailto:", "tel:")):
+                    continue
+                candidate = urlsplit(urljoin(clean_url, href))
+                if candidate.scheme == "https" and candidate.netloc == activity_origin.netloc:
+                    if any(part in {"login", "logout"} for part in candidate.path.split("/")):
+                        continue
+                    safe = urlunsplit((candidate.scheme, candidate.netloc, candidate.path, candidate.query, ""))
+                    if safe in seen_links:
+                        continue
+                    seen_links.add(safe)
+                    links.append({"name": name, "url": safe})
+                elif candidate.scheme in {"http", "https"}:
+                    safe = urlunsplit((candidate.scheme, candidate.netloc, candidate.path, candidate.query, ""))
+                    if safe in seen_external:
+                        continue
+                    seen_external.add(safe)
+                    external_targets.append({"name": name, "url": safe, "metadata_only": True})
+            url_target = str(data.get("urlTarget", "") or "").strip()
+            if url_target:
+                candidate = urlsplit(urljoin(clean_url, url_target))
+                if candidate.scheme in {"http", "https"}:
+                    safe = urlunsplit((candidate.scheme, candidate.netloc, candidate.path, candidate.query, ""))
+                    if candidate.netloc != activity_origin.netloc and safe not in seen_external:
+                        seen_external.add(safe)
+                        external_targets.append({"name": "Activity target", "url": safe, "metadata_only": True})
+            if activity_type == "url" and not external_targets and not links:
+                warnings.append("no URL activity target was found on the rendered page")
+            if activity_type == "folder" and not files:
+                warnings.append("no downloadable folder files were extracted from the rendered page")
+            chapters = []
+            for item in data.get("chapters") or []:
+                if not isinstance(item, dict):
+                    continue
+                href = str(item.get("href", "") or "").strip()
+                if not href:
+                    continue
+                candidate = urlsplit(urljoin(clean_url, href))
+                if candidate.scheme == "https" and candidate.netloc == activity_origin.netloc and candidate.path == "/mod/book/view.php":
+                    chapters.append({"name": " ".join(str(item.get("name", "")).split()), "url": urlunsplit((candidate.scheme, candidate.netloc, candidate.path, candidate.query, ""))})
+            if activity_type == "book":
+                if chapters and not data.get("body"):
+                    warnings.append("book chapter content was not loaded; only table-of-contents links are available")
+                elif not chapters:
+                    warnings.append("no book table of contents was extracted from the rendered page")
+            return {
+                "url": clean_url,
+                "activity_type": activity_type,
+                "title": data.get("title", ""),
+                "intro": data.get("intro", ""),
+                "text": data.get("body", ""),
+                "links": links,
+                "files": files,
+                "chapters": chapters,
+                "external_targets": external_targets,
+                "warnings": list(dict.fromkeys(warnings)),
+            }
+
+    async def notifications(self) -> dict[str, object]:
+        async with self._lock:
+            await self.start()
+            assert self._page is not None
+            page = self._page
+            await self._goto_academic_page(page, f"{self.settings.base_url}/message/output/popup/notifications.php")
+            await self._require_authenticated_page(page)
+            await self._remember_account(page)
+            await self._wait_for_rendered(
+                page,
+                """() => document.querySelectorAll('.notification, [data-region="notification"], .content-item-container.notification').length > 0""",
+                int(self.settings.timeout_seconds * 1000),
+            )
+            data = await page.evaluate(r"""() => {
+                const clean = value => (value || '').replace(/\s+/g, ' ').trim();
+                const count = clean(document.querySelector('[data-region="count-container"]')?.innerText);
+                const seen = new Set();
+                const items = [];
+                for (const node of [...document.querySelectorAll('.content-item-container.notification, .notification, [data-region="notification"]')].slice(0, 100)) {
+                    const id = node.getAttribute('data-id') || node.id || '';
+                    const key = id || clean(node.innerText).slice(0, 120);
+                    if (!key || seen.has(key)) continue;
+                    seen.add(key);
+                    items.push({
+                        id: id,
+                        unread: /\\bunread\\b/.test(node.className || ''),
+                        message: clean(node.querySelector('.notification-message, .message, .notification-content')?.innerText || node.innerText).slice(0, 4000),
+                        timestamp: clean(node.querySelector('.timestamp, time')?.innerText || ''),
+                        href: node.querySelector('a[href]')?.href || '',
+                    });
+                }
+                return {count, items};
+            }""")
+            notifications = []
+            warnings: list[str] = []
+            for item in data.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                href = str(item.get("href", "") or "")
+                safe_url = ""
+                if href:
+                    candidate = urlsplit(href)
+                    if candidate.scheme == "https" and candidate.netloc == urlsplit(self.settings.base_url).netloc:
+                        safe_url = urlunsplit((candidate.scheme, candidate.netloc, candidate.path, candidate.query, ""))
+                notifications.append({
+                    "id": str(item.get("id", "")),
+                    "unread": bool(item.get("unread")),
+                    "message": str(item.get("message", ""))[:4000],
+                    "timestamp": str(item.get("timestamp", ""))[:200],
+                    "url": safe_url,
+                })
+            if not notifications:
+                warnings.append("no notifications were extracted from the rendered notifications page")
+            try:
+                unread_count = int(re.sub(r"\D", "", str(data.get("count", ""))) or 0)
+            except ValueError:
+                unread_count = 0
+            return {"count_display": str(data.get("count", "")), "unread_count": unread_count, "notifications": notifications, "warnings": warnings}
+
+    async def messages(self) -> dict[str, object]:
+        async with self._lock:
+            await self.start()
+            assert self._page is not None
+            page = self._page
+            await self._goto_academic_page(page, f"{self.settings.base_url}/message/index.php")
+            await self._require_authenticated_page(page)
+            await self._remember_account(page)
+            await self._wait_for_rendered(
+                page,
+                """() => document.querySelectorAll('a[data-conversation-id]').length > 0""",
+                int(self.settings.timeout_seconds * 1000),
+            )
+            data = await page.evaluate(r"""() => {
+                const clean = value => (value || '').replace(/\s+/g, ' ').trim();
+                const seen = new Set();
+                const conversations = [];
+                for (const node of [...document.querySelectorAll('a[data-conversation-id]')].slice(0, 100)) {
+                    const id = node.getAttribute('data-conversation-id') || '';
+                    if (!id || seen.has(id)) continue;
+                    seen.add(id);
+                    const container = node.closest('[data-region="conversation"], .conversation, li, div') || node;
+                    conversations.push({
+                        conversation_id: id,
+                        user_id: node.getAttribute('data-user-id') || '',
+                        name: clean(node.innerText).slice(0, 300),
+                        preview: clean(container.innerText).slice(0, 1000),
+                        unread: /\\bunread\\b/.test(container.className || ''),
+                    });
+                }
+                const messages = [...document.querySelectorAll('[data-region="messages-container"] [data-region="list"] .message, [data-region="message"], .message')]
+                    .slice(0, 200).map(n => ({
+                        text: clean(n.querySelector('.message-content, .text, [data-region="message-content"]')?.innerText || n.innerText).slice(0, 10000),
+                        author: clean(n.querySelector('.user, .author, [data-region="message-author"]')?.innerText).slice(0, 200),
+                        timestamp: clean(n.querySelector('time, .timestamp')?.innerText).slice(0, 200),
+                    })).filter(m => m.text);
+                const total = clean(document.body?.innerText || '').match(/(\\d+)\\s+total conversations/i);
+                return {conversations, messages, total: total ? total[1] : ''};
+            }""")
+            conversations = []
+            for item in data.get("conversations") or []:
+                if not isinstance(item, dict):
+                    continue
+                conversations.append({
+                    "conversation_id": str(item.get("conversation_id", "")),
+                    "user_id": str(item.get("user_id", "")),
+                    "name": str(item.get("name", ""))[:300],
+                    "preview": str(item.get("preview", ""))[:1000],
+                    "unread": bool(item.get("unread")),
+                })
+            rendered = [m for m in (data.get("messages") or []) if isinstance(m, dict) and str(m.get("text", "")).strip()][:100]
+            warnings: list[str] = []
+            if not conversations:
+                warnings.append("no message conversations were extracted from the rendered page")
+            if not rendered:
+                warnings.append("message bodies were not rendered; only the conversation overview is available")
+            return {
+                "total_display": str(data.get("total", "")),
+                "conversations": conversations,
+                "messages": rendered,
+                "warnings": warnings,
+            }
 
     async def quizzes(self, course_id: int) -> dict[str, object]:
         if not isinstance(course_id, int) or isinstance(course_id, bool) or course_id <= 0:

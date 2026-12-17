@@ -220,7 +220,7 @@ async def test_real_mcp_registry_exposes_drive_tools_and_uses_account_storage(tm
         tools = {tool.name: tool for tool in (await session.list_tools()).tools}
         assert {"discover_google_drive_folder", "download_google_drive_folder"} <= tools.keys()
         assert tools["download_google_drive_folder"].annotations.readOnlyHint is True
-        assert len(tools) == 26
+        assert len(tools) == 30
         result = await session.call_tool("download_google_drive_folder", {"folder_url": ROOT_URL, "course_id": 1229})
     assert result.isError is False, result.content
     payload = result.structuredContent["result"] if "result" in result.structuredContent else result.structuredContent
