@@ -16,8 +16,8 @@ from uit_mcp.errors import DocumentError, DownloadRejectedError, InvalidFileRefe
 from uit_mcp.google_drive import GoogleDriveService, parse_drive_folder_html
 from uit_mcp.mcp_server import build_mcp_server
 
-ROOT_URL = "https://drive.google.com/drive/folders/1Em0muc3NM42LE0jULZLPAq0u8PBI4Xe6?usp=drive_link"
-ROOT_ID = "1Em0muc3NM42LE0jULZLPAq0u8PBI4Xe6"
+ROOT_URL = "https://drive.google.com/drive/folders/synthetic_folder_000001?usp=drive_link"
+ROOT_ID = "synthetic_folder_000001"
 
 
 def _row(file_id: str, label: str, mime: str = "application/pdf", target: str = "doc") -> str:
@@ -34,13 +34,13 @@ def _page(*rows: str, title: str = "l? thuy?t - Google Drive") -> bytes:
 
 def test_parse_rows_enriches_mime_detects_folders_and_ignores_bad_rows() -> None:
     page = _page(
-        _row("file_00000001", "IT005 - Ch\u01b0\u01a1ng 1.pdf PDF Shared"),
+        _row("file_00000001", "Sample - Chapter 1.pdf PDF Shared"),
         _row("folder_000001", "Nested material Folder Shared", "application/vnd.google-apps.folder", "folder"),
         _row("file_00000001", "duplicate.pdf PDF Shared"),
         _row("../bad", "bad.pdf PDF Shared"),
     )
     assert parse_drive_folder_html(page.decode()) == [
-        {"file_id": "file_00000001", "filename": "IT005 - Ch\u01b0\u01a1ng 1.pdf", "mime_type": "application/pdf", "is_folder": False},
+        {"file_id": "file_00000001", "filename": "Sample - Chapter 1.pdf", "mime_type": "application/pdf", "is_folder": False},
         {"file_id": "folder_000001", "filename": "Nested material", "mime_type": "application/vnd.google-apps.folder", "is_folder": True},
     ]
 
@@ -53,7 +53,7 @@ def test_folder_url_requires_https_drive_folder_path() -> None:
         f"https://evil.example/drive/folders/{ROOT_ID}",
         f"https://user:pass@drive.google.com/drive/folders/{ROOT_ID}",
         f"https://drive.google.com/drive/folders/{ROOT_ID}#fragment",
-        "https://drive.google.com/file/d/1Em0muc3NM42LE0jULZLPAq0u8PBI4Xe6/view",
+        "https://drive.google.com/file/d/synthetic_folder_000001/view",
     ):
         with pytest.raises(InvalidFileReferenceError):
             GoogleDriveService.folder_id_from_url(url)
@@ -119,17 +119,17 @@ async def test_download_uses_existing_storage_manifest_dedupes_and_preserves_unr
         body = b"%PDF-1.7 root" if file_id == "file_00000001" else b"%PDF-1.7 nested"
         return httpx.Response(200, request=request, headers={"content-type": "application/pdf", "content-length": str(len(body))}, content=body)
 
-    storage = DocumentStorage(tmp_path / "storage", account_id="8301")
-    unrelated = storage.root / "courses/course-1229/Browser resources/Existing.pdf/Existing.pdf"
+    storage = DocumentStorage(tmp_path / "storage", account_id="71019")
+    unrelated = storage.root / "courses/course-7102/Browser resources/Existing.pdf/Existing.pdf"
     unrelated.parent.mkdir(parents=True)
     unrelated.write_bytes(b"keep")
     async with GoogleDriveService(transport=httpx.MockTransport(handler)) as service:
-        first = await service.download_folder(ROOT_URL, course_id=1229, folder_name="l\u00fd thuy\u1ebft", storage=storage)
-        second = await service.download_folder(ROOT_URL, course_id=1229, folder_name="l\u00fd thuy\u1ebft", storage=storage)
+        first = await service.download_folder(ROOT_URL, course_id=7102, folder_name="l\u00fd thuy\u1ebft", storage=storage)
+        second = await service.download_folder(ROOT_URL, course_id=7102, folder_name="l\u00fd thuy\u1ebft", storage=storage)
     assert first["downloaded"] == 2 and first["failed"] == first["rejected"] == 0
     assert second["skipped_unchanged"] == 2 and second["downloaded"] == 0
     assert unrelated.read_bytes() == b"keep"
-    manifest = storage.load_manifest(1229)
+    manifest = storage.load_manifest(7102)
     assert len(manifest.entries) == 2
     for entry in manifest.entries.values():
         assert entry.status == "downloaded"
@@ -152,7 +152,7 @@ async def test_workspace_native_file_is_rejected_without_download(tmp_path: Path
         ))
 
     async with GoogleDriveService(transport=httpx.MockTransport(handler)) as service:
-        result = await service.download_folder(ROOT_URL, course_id=1229, folder_name="l\u00fd thuy\u1ebft", storage=DocumentStorage(tmp_path / "storage"))
+        result = await service.download_folder(ROOT_URL, course_id=7102, folder_name="l\u00fd thuy\u1ebft", storage=DocumentStorage(tmp_path / "storage"))
     assert result["rejected"] == 1 and result["downloaded"] == 0 and calls == 1
 
 
@@ -203,7 +203,7 @@ async def test_download_rejects_content_length_mismatch(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_real_mcp_registry_exposes_drive_tools_and_uses_account_storage(tmp_path: Path) -> None:
     settings = Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path)
-    storage = DocumentStorage(tmp_path, account_id="8301")
+    storage = DocumentStorage(tmp_path, account_id="71019")
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.startswith("/drive/folders/"):
@@ -221,7 +221,7 @@ async def test_real_mcp_registry_exposes_drive_tools_and_uses_account_storage(tm
         assert {"discover_google_drive_folder", "download_google_drive_folder"} <= tools.keys()
         assert tools["download_google_drive_folder"].annotations.readOnlyHint is True
         assert len(tools) == 30
-        result = await session.call_tool("download_google_drive_folder", {"folder_url": ROOT_URL, "course_id": 1229})
+        result = await session.call_tool("download_google_drive_folder", {"folder_url": ROOT_URL, "course_id": 7102})
     assert result.isError is False, result.content
     payload = result.structuredContent["result"] if "result" in result.structuredContent else result.structuredContent
     assert payload["downloaded"] == 1

@@ -166,7 +166,7 @@ class _LoginRedirectPage(_AccountPage):
 @pytest.mark.parametrize(
     "raw, expected",
     [
-        ("/mod/resource/view.php?id=24443&token=secret", "https://courses.example.test/mod/resource/view.php?id=24443"),
+        ("/mod/resource/view.php?id=71003&token=secret", "https://courses.example.test/mod/resource/view.php?id=71003"),
         ("/pluginfile.php/7/a%20b.pdf?token=secret&forcedownload=1", "https://courses.example.test/pluginfile.php/7/a%20b.pdf?forcedownload=1"),
         ("/webservice/pluginfile.php/7/course/a.pdf?wstoken=secret", "https://courses.example.test/webservice/pluginfile.php/7/course/a.pdf"),
     ],

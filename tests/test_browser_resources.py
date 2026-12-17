@@ -82,17 +82,17 @@ class _CourseContentsPage(_Page):
     def locator(self, selector: str) -> _ModuleLocator:
         if selector == "li.section":
             return _ModuleLocator([{
-                "id": "7399",
+                "id": "7102",
                 "number": "0",
                 "name": "General",
-                "link": "https://courses.example.test/course/section.php?id=7399",
+                "link": "https://courses.example.test/course/section.php?id=7102",
                 "has_sectionname": True,
                 "hidden": False,
                 "activity_count": 3,
                 "activities": [
-                    {"id": 24443, "name": "Linear Regression", "href": "https://courses.example.test/mod/resource/view.php?id=24443", "module_type": "resource"},
-                    {"id": 24443, "name": "Linear Regression", "href": "https://courses.example.test/mod/resource/view.php?id=24443", "module_type": "resource"},
-                    {"id": 24444, "name": "Seminar slides", "href": "https://courses.example.test/mod/resource/view.php?id=24444", "module_type": "resource"},
+                    {"id": 71003, "name": "Linear Regression", "href": "https://courses.example.test/mod/resource/view.php?id=71003", "module_type": "resource"},
+                    {"id": 71003, "name": "Linear Regression", "href": "https://courses.example.test/mod/resource/view.php?id=71003", "module_type": "resource"},
+                    {"id": 71004, "name": "Seminar slides", "href": "https://courses.example.test/mod/resource/view.php?id=71004", "module_type": "resource"},
                 ],
             }])
         if selector == "body":
@@ -147,19 +147,19 @@ async def test_browser_course_contents_extracts_sections_and_deduplicated_activi
         Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
         page=_CourseContentsPage(),
     )
-    result = await service.course_contents(1073)
-    assert result["course_id"] == 1073
+    result = await service.course_contents(7101)
+    assert result["course_id"] == 7101
     sections = result["sections"]
     assert len(sections) == 1
-    assert sections[0]["id"] == 7399
+    assert sections[0]["id"] == 7102
     assert sections[0]["number"] == 0
     assert sections[0]["name"] == "General"
     activities = sections[0]["activities"]
     assert [activity["url"] for activity in activities] == [
-        "https://courses.example.test/mod/resource/view.php?id=24443",
-        "https://courses.example.test/mod/resource/view.php?id=24444",
+        "https://courses.example.test/mod/resource/view.php?id=71003",
+        "https://courses.example.test/mod/resource/view.php?id=71004",
     ]
-    assert [activity["id"] for activity in activities] == [24443, 24444]
+    assert [activity["id"] for activity in activities] == [71003, 71004]
     assert all(activity["activity_type"] == "resource" for activity in activities)
     assert result["warnings"] == ["section 0 rendered 3 activities but only 2 were extracted"]
 
@@ -173,7 +173,7 @@ async def test_browser_assignment_extracts_structured_requirements_and_preserves
                 "dates": "Opened: Monday, 26 October 2026, 12:00 AM Due: Tuesday, 10 November 2026, 11:59 PM",
                 "requirements": "Implement linear regression.",
                 "attachmentLinks": [
-                    {"name": "boston_housing.csv", "href": "https://courses.example.test/pluginfile.php/95940/mod_assign/introattachment/0/boston_housing.csv"},
+                    {"name": "boston_housing.csv", "href": "https://courses.example.test/pluginfile.php/71006/mod_assign/introattachment/0/boston_housing.csv"},
                     {"name": "External", "href": "https://elsewhere.example/file.pdf"},
                 ],
                 "statusRows": [
@@ -188,13 +188,13 @@ async def test_browser_assignment_extracts_structured_requirements_and_preserves
         Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
         page=_AssignmentPage(),
     )
-    result = await service.assignment("https://courses.example.test/mod/assign/view.php?id=24441")
-    assert result["assignment_id"] == 24441
+    result = await service.assignment("https://courses.example.test/mod/assign/view.php?id=71005")
+    assert result["assignment_id"] == 71005
     assert result["title"] == "B?i t?p - Deadline: 10/11/2026"
     assert "10 November 2026" in result["dates_display"]
     assert result["requirements"] == "Implement linear regression."
     assert [item["name"] for item in result["attachments"]] == ["boston_housing.csv"]
-    assert result["attachments"][0]["url"].endswith("/pluginfile.php/95940/mod_assign/introattachment/0/boston_housing.csv")
+    assert result["attachments"][0]["url"].endswith("/pluginfile.php/71006/mod_assign/introattachment/0/boston_housing.csv")
     assert result["submission_status"] == "submitted"
     assert result["status_display"]["Grading status"] == "Not graded"
     assert result["submission_files"] == [{"name": "submission.ipynb"}]
@@ -288,7 +288,7 @@ async def test_browser_assignment_submission_status_classification(
         Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
         page=_StatusPage(),
     )
-    result = await service.assignment("https://courses.example.test/mod/assign/view.php?id=24441")
+    result = await service.assignment("https://courses.example.test/mod/assign/view.php?id=71005")
     assert result["submission_status"] == expected
     assert ("submission status row was not found" in result["warnings"]) is warns
 
@@ -308,7 +308,7 @@ async def test_browser_calendar_uses_course_filter_and_extracts_events(tmp_path:
             if "event-item" in script:
                 return [{
                     "title": "Linear Regression due",
-                    "href": "https://courses.example.test/mod/assign/view.php?id=24441",
+                    "href": "https://courses.example.test/mod/assign/view.php?id=71005",
                     "day": "2026-11-10",
                     "component": "mod_assign",
                     "event_type": "due",
@@ -323,8 +323,8 @@ async def test_browser_calendar_uses_course_filter_and_extracts_events(tmp_path:
         Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
         page=page,
     )
-    result = await service.calendar_events(1073)
-    assert page.goto_calls == ["https://courses.example.test/calendar/view.php?view=month&course=1073"]
+    result = await service.calendar_events(7101)
+    assert page.goto_calls == ["https://courses.example.test/calendar/view.php?view=month&course=7101"]
     assert result["events"][0]["title"] == "Linear Regression due"
     assert result["warnings"] == []
 
@@ -382,16 +382,16 @@ async def test_browser_announcements_include_bounded_post_bodies(tmp_path: Path)
         Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
         page=page,
     )
-    result = await service.announcements(1073)
+    result = await service.announcements(7101)
     announcement = result["announcements"][0]
     assert announcement["posts"][0]["text"] == "Lab starts next week."
     assert announcement["body"] == "Lab starts next week."
     assert result["warnings"] == []
     assert any(url.endswith("/mod/forum/discuss.php?d=55") for url in page.goto_calls)
 
-    discussions = await service.forum_discussions(1073)
+    discussions = await service.forum_discussions(7101)
     assert discussions["discussions"][0]["body"] == "Lab starts next week."
-    listed = await service.forum_discussions(1073, include_posts=False)
+    listed = await service.forum_discussions(7101, include_posts=False)
     assert "body" not in listed["discussions"][0]
 
 
@@ -414,22 +414,22 @@ async def test_browser_list_stored_resources_reports_account_scope(tmp_path: Pat
 async def test_browser_resource_discovery_and_bounded_batches(tmp_path: Path) -> None:
     class _DiscoveryService(BrowserDeadlineService):
         async def courses(self) -> list[dict[str, object]]:
-            return [_Course(id=1073, full_name="CS115", short_name="CS115"), _Course(id=7, full_name="Other", short_name="Other")]
+            return [_Course(id=7101, full_name="CS901", short_name="CS901"), _Course(id=7, full_name="Other", short_name="Other")]
 
         async def course_contents(self, course_id: int) -> dict[str, object]:
             if course_id == 7:
                 return {"course_id": 7, "sections": [{"id": 1, "number": 0, "name": "General", "activities": []}], "warnings": []}
             return {
-                "course_id": 1073,
+                "course_id": 7101,
                 "sections": [
                     {
                         "id": 1,
                         "number": 1,
                         "name": "Slides",
                         "activities": [
-                            {"id": 24443, "name": "Linear Regression", "activity_type": "resource", "module_type": "resource", "url": "https://courses.example.test/mod/resource/view.php?id=24443"},
-                            {"id": 24444, "name": "Gradient Descent", "activity_type": "resource", "module_type": "resource", "url": "https://courses.example.test/mod/resource/view.php?id=24444"},
-                            {"id": 22284, "name": "Quiz 1", "activity_type": "quiz", "module_type": "quiz", "url": "https://courses.example.test/mod/quiz/view.php?id=22284"},
+                            {"id": 71003, "name": "Linear Regression", "activity_type": "resource", "module_type": "resource", "url": "https://courses.example.test/mod/resource/view.php?id=71003"},
+                            {"id": 71004, "name": "Gradient Descent", "activity_type": "resource", "module_type": "resource", "url": "https://courses.example.test/mod/resource/view.php?id=71004"},
+                            {"id": 71007, "name": "Quiz 1", "activity_type": "quiz", "module_type": "quiz", "url": "https://courses.example.test/mod/quiz/view.php?id=71007"},
                         ],
                     }
                 ],
@@ -442,9 +442,9 @@ async def test_browser_resource_discovery_and_bounded_batches(tmp_path: Path) ->
         storage=DocumentStorage(tmp_path),
     )
     found = await service.find_resources(query="linear", section="slides", activity_type="resource", limit=5)
-    assert [item["activity_id"] for item in found["resources"]] == [24443]
-    quizzes = await service.find_resources(course_id=1073, activity_type="quiz")
-    assert [item["activity_id"] for item in quizzes["resources"]] == [22284]
+    assert [item["activity_id"] for item in found["resources"]] == [71003]
+    quizzes = await service.find_resources(course_id=7101, activity_type="quiz")
+    assert [item["activity_id"] for item in quizzes["resources"]] == [71007]
 
     batch = await service.download_resources([
         {"course_id": 7, "resource_url": "/pluginfile.php/7/lecture.txt", "filename": "lecture.txt"},
@@ -479,7 +479,7 @@ async def test_browser_assignment_returns_one_entry_per_submitted_file(tmp_path:
         Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
         page=_MultiFilePage(),
     )
-    result = await service.assignment("https://courses.example.test/mod/assign/view.php?id=22838")
+    result = await service.assignment("https://courses.example.test/mod/assign/view.php?id=71008")
     assert [item["name"] for item in result["submission_files"]] == ["report.pdf", "capture.pcapng"]
     assert [item["path"] for item in result["submission_files"]] == [
         "/pluginfile.php/1/assignsubmission_file/submission_files/2/report.pdf",
@@ -499,7 +499,7 @@ async def test_browser_grades_overview_lists_course_totals(tmp_path: Path) -> No
             return {
                 "found": True,
                 "headers": ["Course name", "Grade"],
-                "items": [{"course_id": 1073, "course_name": "CS115", "grade": "27.00"}],
+                "items": [{"course_id": 7101, "course_name": "CS901", "grade": "19.00"}],
             }
 
     page = _OverviewPage()
@@ -509,7 +509,7 @@ async def test_browser_grades_overview_lists_course_totals(tmp_path: Path) -> No
     )
     result = await service.grades(None)
     assert result["report"] == "overview"
-    assert result["items"] == [{"course_id": 1073, "course_name": "CS115", "grade": "27.00"}]
+    assert result["items"] == [{"course_id": 7101, "course_name": "CS901", "grade": "19.00"}]
     assert page.url == "https://courses.example.test/grade/report/overview/index.php"
 
 
@@ -525,11 +525,11 @@ async def test_browser_quiz_info_includes_attempts_and_review_links(tmp_path: Pa
                 "attempts": [{
                     "label": "Attempt 1",
                     "summary": {"Status": "Finished", "Grade": "10.00 out of 10.00 (100%)"},
-                    "review_url": "https://courses.example.test/mod/quiz/review.php?attempt=166101&cmid=25205",
+                    "review_url": "https://courses.example.test/mod/quiz/review.php?attempt=710009&cmid=71010",
                 }],
                 "reviewLinks": [{
                     "name": "Review",
-                    "href": "https://courses.example.test/mod/quiz/review.php?attempt=166101&cmid=25205",
+                    "href": "https://courses.example.test/mod/quiz/review.php?attempt=710009&cmid=71010",
                 }],
                 "finalGrade": "Your final grade for this quiz is 10.00/10.00.",
             }
@@ -538,10 +538,10 @@ async def test_browser_quiz_info_includes_attempts_and_review_links(tmp_path: Pa
         Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
         page=_QuizPage(),
     )
-    result = await service.quiz_info("https://courses.example.test/mod/quiz/view.php?id=25205")
+    result = await service.quiz_info("https://courses.example.test/mod/quiz/view.php?id=71010")
     assert result["attempts"][0]["label"] == "Attempt 1"
-    assert result["attempts"][0]["review_url"].endswith("/mod/quiz/review.php?attempt=166101&cmid=25205")
-    assert result["review_url"].endswith("/mod/quiz/review.php?attempt=166101&cmid=25205")
+    assert result["attempts"][0]["review_url"].endswith("/mod/quiz/review.php?attempt=710009&cmid=71010")
+    assert result["review_url"].endswith("/mod/quiz/review.php?attempt=710009&cmid=71010")
     assert "final grade" in result["final_grade"]
 
 
@@ -589,9 +589,9 @@ async def test_browser_forum_discovery_lists_all_forums_and_prefers_announcement
         Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
         page=page,
     )
-    forums = await service.list_forums(976)
+    forums = await service.list_forums(718)
     assert [item["url"].rsplit("=", 1)[1] for item in forums["forums"]] == ["10", "11"]
-    discussions = await service.forum_discussions(976, include_posts=False)
+    discussions = await service.forum_discussions(718, include_posts=False)
     assert page.forum_urls_visited == ["https://courses.example.test/mod/forum/view.php?id=11"]
     assert discussions["forum_url"].endswith("id=11")
 
@@ -623,7 +623,7 @@ async def test_browser_assignment_extracts_structured_feedback_rubric_and_online
         Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
         page=_FeedbackPage(),
     )
-    result = await service.assignment("https://courses.example.test/mod/assign/view.php?id=27198")
+    result = await service.assignment("https://courses.example.test/mod/assign/view.php?id=71011")
     assert result["feedback"]["grading_status"] == "Graded"
     assert result["feedback"]["text"] == "Well argued."
     assert result["rubric"]["present"] is True
@@ -644,12 +644,12 @@ async def test_browser_quiz_review_extracts_questions_and_rejects_foreign_urls(t
                     "id": "question-1-24",
                     "number": "24",
                     "type": "multichoice",
-                    "text": "Who are the workers?",
+                    "text": "How many sides does a triangle have?",
                     "answers": [
-                        {"text": "C?ng nh?n, n?ng d?n.", "selected": True, "correct": True},
-                        {"text": "Landowners", "selected": False, "correct": False},
+                        {"text": "Ba cạnh.", "selected": True, "correct": True},
+                        {"text": "Four sides", "selected": False, "correct": False},
                     ],
-                    "right_answer": "The correct answer is: C?ng nh?n, n?ng d?n.",
+                    "right_answer": "The correct answer is: Ba cạnh.",
                     "feedback": "Well done.",
                     "general_feedback": "",
                     "state": "Correct",
@@ -662,13 +662,13 @@ async def test_browser_quiz_review_extracts_questions_and_rejects_foreign_urls(t
         Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
         page=page,
     )
-    result = await service.quiz_review("https://courses.example.test/mod/quiz/review.php?attempt=166101&cmid=25205")
-    assert page.url.endswith("/mod/quiz/review.php?attempt=166101&cmid=25205")
+    result = await service.quiz_review("https://courses.example.test/mod/quiz/review.php?attempt=710009&cmid=71010")
+    assert page.url.endswith("/mod/quiz/review.php?attempt=710009&cmid=71010")
     assert result["summary"]["Grade"] == "10.00 out of 10.00"
     question = result["questions"][0]
     assert question["type"] == "multichoice"
-    assert question["selected_answers"] == ["C?ng nh?n, n?ng d?n."]
-    assert question["correct_answers"] == ["C?ng nh?n, n?ng d?n."]
+    assert question["selected_answers"] == ["Ba cạnh."]
+    assert question["correct_answers"] == ["Ba cạnh."]
     assert question["grade"] == "Mark 0.40 out of 0.40"
     assert question["feedback"] == "Well done."
     with pytest.raises(BrowserExtractionError):
@@ -699,7 +699,7 @@ async def test_browser_resource_content_extracts_page_folder_and_external_url_me
         Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
         page=page,
     )
-    result = await service.resource_content("https://courses.example.test/mod/url/view.php?id=16115")
+    result = await service.resource_content("https://courses.example.test/mod/url/view.php?id=71012")
     assert result["activity_type"] == "url"
     assert result["external_targets"][0]["url"].startswith("https://drive.google.com/")
     assert result["external_targets"][0]["metadata_only"] is True
@@ -712,7 +712,7 @@ async def test_browser_resource_content_extracts_page_folder_and_external_url_me
         "links": [],
         "urlTarget": "",
         "files": [
-            {"name": "Lab 5.pdf", "href": "https://courses.example.test/pluginfile.php/89756/mod_folder/content/0/Lab%205/Lab%205.pdf?forcedownload=1"},
+            {"name": "Lab 5.pdf", "href": "https://courses.example.test/pluginfile.php/71013/mod_folder/content/0/Lab%205/Lab%205.pdf?forcedownload=1"},
             {"name": "Outside", "href": "https://elsewhere.example/file.pdf"},
         ],
         "chapters": [],
@@ -721,7 +721,7 @@ async def test_browser_resource_content_extracts_page_folder_and_external_url_me
         Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
         page=folder_page,
     )
-    folder = await folder_service.resource_content("https://courses.example.test/mod/folder/view.php?id=21246")
+    folder = await folder_service.resource_content("https://courses.example.test/mod/folder/view.php?id=71014")
     assert folder["activity_type"] == "folder"
     assert [item["name"] for item in folder["files"]] == ["Lab 5.pdf"]
     assert any("omitted" in warning for warning in folder["warnings"])
@@ -757,7 +757,7 @@ async def test_browser_notifications_and_messages_are_bounded_read_only(tmp_path
         async def evaluate(self, _script: str) -> object:
             return {
                 "total": "3",
-                "conversations": [{"conversation_id": "918", "user_id": "8301", "name": "Teacher", "preview": "Hello", "unread": True}],
+                "conversations": [{"conversation_id": "719", "user_id": "71019", "name": "Teacher", "preview": "Hello", "unread": True}],
                 "messages": [],
             }
     message_page = _MessagesPage()
@@ -767,7 +767,7 @@ async def test_browser_notifications_and_messages_are_bounded_read_only(tmp_path
     )
     messages = await message_service.messages()
     assert messages["total_display"] == "3"
-    assert messages["conversations"][0]["conversation_id"] == "918"
+    assert messages["conversations"][0]["conversation_id"] == "719"
     assert any("not rendered" in warning for warning in messages["warnings"])
 
 @pytest.mark.asyncio
@@ -786,7 +786,7 @@ async def test_browser_resource_content_reports_direct_download_metadata(tmp_pat
 
         async def goto(self, url: str, **_: object) -> None:
             download = type("_DownloadMeta", (), {
-                "url": "https://courses.example.test/pluginfile.php/89757/mod_resource/content/4/template.docx",
+                "url": "https://courses.example.test/pluginfile.php/71015/mod_resource/content/4/template.docx",
                 "suggested_filename": "template.docx",
             })()
             asyncio.get_running_loop().call_later(0.01, self.handlers["download"], download)
@@ -797,10 +797,10 @@ async def test_browser_resource_content_reports_direct_download_metadata(tmp_pat
         Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
         page=page,
     )
-    result = await service.resource_content("https://courses.example.test/mod/resource/view.php?id=21247")
+    result = await service.resource_content("https://courses.example.test/mod/resource/view.php?id=71016")
     assert result["title"] == "template.docx"
     assert result["files"][0]["name"] == "template.docx"
-    assert result["files"][0]["path"] == "/pluginfile.php/89757/mod_resource/content/4/template.docx"
+    assert result["files"][0]["path"] == "/pluginfile.php/71015/mod_resource/content/4/template.docx"
     assert any("directly to a download" in warning for warning in result["warnings"])
     assert page.removed == ["download"]
     assert not any(path.suffix == ".docx" for path in tmp_path.rglob("*"))

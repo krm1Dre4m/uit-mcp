@@ -2,6 +2,8 @@
 
 Một MCP server dành cho [Courses UIT](https://courses.uit.edu.vn), giúp AI tương tác trực tiếp với hệ thống học tập của trường.
 
+**Dự án không chính thức**, không thuộc UIT hay Moodle. Chỉ sử dụng với tài khoản và quyền truy cập của bạn, tuân thủ quy định của UIT và từng môn học; khả năng tự động hóa chưa được UIT xác nhận chính thức.
+
 ## Tính năng
 
 - **Môn học:** tra cứu môn học, bài tập, deadline và sự kiện trên lịch.

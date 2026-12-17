@@ -96,9 +96,9 @@ def test_course_card_rows_accept_relative_links_and_reject_non_course_links() ->
 def test_forum_activity_url_uses_same_origin_course_link() -> None:
     assert _forum_activity_url(
         "https://courses.example.test",
-        ["https://courses.example.test/mod/forum/view.php?id=9325", "https://elsewhere.test/mod/forum/view.php?id=1"],
-    ) == "https://courses.example.test/mod/forum/view.php?id=9325"
-    assert _forum_activity_url("https://courses.example.test", ["/course/view.php?id=1073"]) is None
+        ["https://courses.example.test/mod/forum/view.php?id=71017", "https://elsewhere.test/mod/forum/view.php?id=1"],
+    ) == "https://courses.example.test/mod/forum/view.php?id=71017"
+    assert _forum_activity_url("https://courses.example.test", ["/course/view.php?id=7101"]) is None
 
 
 def test_timeline_filter_selection_is_idempotent_for_active_value() -> None:
