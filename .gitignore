@@ -47,3 +47,5 @@ storage/
 .site-work/
 plugins/
 site.tar.gz
+
+AGENTS.md
