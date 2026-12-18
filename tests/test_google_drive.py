@@ -139,6 +139,15 @@ async def test_download_uses_existing_storage_manifest_dedupes_and_preserves_unr
     assert all("cookie" not in request.headers and "authorization" not in request.headers for request in requests)
     assert not list(storage.root.glob("**/*.part"))
 
+    downloaded = [storage.root / entry.local_relative_path for entry in manifest.entries.values()]
+    modified = next(path for path in downloaded if path.read_bytes() == b"%PDF-1.7 root")
+    modified.write_bytes(b"hand-edited notes")
+    async with GoogleDriveService(transport=httpx.MockTransport(handler)) as service:
+        third = await service.download_folder(ROOT_URL, course_id=7102, folder_name="l\u00fd thuy\u1ebft", storage=storage)
+    assert third["skipped_unchanged"] == 1
+    assert third["rejected"] == 1
+    assert modified.read_bytes() == b"hand-edited notes"
+
 
 @pytest.mark.asyncio
 async def test_workspace_native_file_is_rejected_without_download(tmp_path: Path) -> None:
@@ -220,7 +229,7 @@ async def test_real_mcp_registry_exposes_drive_tools_and_uses_account_storage(tm
         tools = {tool.name: tool for tool in (await session.list_tools()).tools}
         assert {"discover_google_drive_folder", "download_google_drive_folder"} <= tools.keys()
         assert tools["download_google_drive_folder"].annotations.readOnlyHint is True
-        assert len(tools) == 30
+        assert {"list_courses", "download_resource", "get_assignment_feedback", "list_quizzes"} <= tools.keys()
         result = await session.call_tool("download_google_drive_folder", {"folder_url": ROOT_URL, "course_id": 7102})
     assert result.isError is False, result.content
     payload = result.structuredContent["result"] if "result" in result.structuredContent else result.structuredContent

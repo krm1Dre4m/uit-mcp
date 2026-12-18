@@ -124,3 +124,12 @@ def test_course_probe_counts_only_course_links_and_not_names() -> None:
 def test_base_url_rejects_embedded_credentials() -> None:
     with pytest.raises(ValueError):
         Settings(base_url="https://student:password@example.test")
+
+
+def test_default_settings_use_absolute_user_data_paths(monkeypatch, tmp_path):
+    monkeypatch.setenv("UIT_MCP_DATA_DIR", str(tmp_path))
+    settings = Settings()
+    assert settings.auth_state_path == tmp_path / "auth-state.json"
+    assert settings.storage_root == tmp_path / "storage"
+    assert settings.auth_state_path.is_absolute()
+    assert settings.storage_root.is_absolute()
