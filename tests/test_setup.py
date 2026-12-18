@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import sys
 from pathlib import Path
 
 import pytest
@@ -169,3 +170,125 @@ def test_sandbox_denial_is_distinguished_from_missing_libraries() -> None:
     assert setup._sandbox_denied(denial) is True
     assert setup._missing_browser_libraries(denial) is False
     assert setup._missing_browser_libraries("error while loading shared libraries: libgbm.so.1") is True
+
+
+def _python_command(body: str) -> list[str]:
+    return [sys.executable, "-c", body]
+
+
+def test_streamed_subprocess_prints_output_and_retains_it(capsys: pytest.CaptureFixture[str]) -> None:
+    result = setup._run(
+        _python_command("import sys\nprint('downloading 50%')\nprint('temporary failure', file=sys.stderr)"),
+        stream_output=True,
+    )
+    output = capsys.readouterr()
+    assert result.returncode == 0
+    assert "downloading 50%" in output.out
+    assert "temporary failure" in output.out
+    assert "downloading 50%" in result.stdout
+    assert "temporary failure" in result.stdout
+
+
+def test_streaming_uses_the_terminal_directly_when_available(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[bool] = []
+    monkeypatch.setattr(setup.sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(
+        setup,
+        "_run_with_pipe",
+        lambda *_args, **kwargs: calls.append(kwargs["capture"]) or setup.CommandResult(0, "", ""),
+    )
+    setup._run(_python_command("print('unused')"), stream_output=True)
+    assert calls == [False]
+
+
+def test_failed_streamed_subprocess_keeps_error_output(capsys: pytest.CaptureFixture[str]) -> None:
+    result = setup._run(
+        _python_command("import sys\nprint('downloading chromium')\nprint('download failed', file=sys.stderr)\nraise SystemExit(3)"),
+        stream_output=True,
+    )
+    output = capsys.readouterr()
+    assert result.returncode == 3
+    assert "downloading chromium" in result.stdout
+    assert "download failed" in result.stdout
+    assert "download failed" in output.out
+
+
+def test_install_playwright_status_and_retry_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    uv = _fake_executable(tmp_path / "bin" / "uv", "#!/bin/sh\necho 'download stalled'\nexit 2\n")
+    monkeypatch.setattr(setup, "_project_environment", lambda _uv, *, offline=False: {})
+    with pytest.raises(setup.SetupError) as caught:
+        setup.install_playwright(uv=uv, assume_yes=False)
+    message = str(caught.value)
+    output = capsys.readouterr().out
+    assert "download stalled" in output
+    assert setup._format_command([uv, "run", "--directory", setup.PROJECT_ROOT, "--no-sync", "playwright", "install", "chromium"]) in message
+    assert "exit code 2" in message
+
+
+def test_interrupt_terminates_a_silent_child_process(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    marker = tmp_path / "interrupt-probe.pid"
+    child = _python_command(
+        "import os, signal, time\n"
+        "print(os.getpid(), flush=True)\n"
+        "signal.signal(signal.SIGTERM, lambda *_: None)\n"
+        "time.sleep(30)\n"
+    )
+
+    def interrupt_after_start(_process, lines, _reader, _collected) -> None:
+        line = lines.get(timeout=5)
+        while line is None:
+            line = lines.get(timeout=5)
+        marker.write_text(line.strip(), encoding="utf-8")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(setup, "_forward_stream", interrupt_after_start)
+    monkeypatch.setattr(setup, "TERMINATE_TIMEOUT_SECONDS", 1.0)
+    with pytest.raises(KeyboardInterrupt):
+        setup._run(child, stream_output=True)
+    assert marker.is_file()
+    pid = int(marker.read_text(encoding="utf-8"))
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    assert "Interrupt received; stopping the running download" in capsys.readouterr().err
+
+
+def test_windows_cleanup_uses_taskkill(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    class RunningProcess:
+        pid = 9876
+
+        def poll(self) -> None:
+            return None
+
+    monkeypatch.setattr(setup.os, "name", "nt")
+    monkeypatch.setattr(setup.subprocess, "run", lambda command, **_kwargs: calls.append(command))
+    setup._terminate_process_tree(RunningProcess())
+    assert calls == [["taskkill", "/PID", "9876", "/T", "/F"]]
+
+
+def test_install_playwright_reports_completion_only_after_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    uv = _fake_executable(tmp_path / "bin" / "uv", "#!/bin/sh\necho 'downloading chromium'\nexit 0\n")
+    monkeypatch.setattr(setup, "_project_environment", lambda _uv, *, offline=False: {})
+    monkeypatch.setattr(setup, "_launch_probe", lambda *_args, **_kwargs: setup.CommandResult(0, "Chromium 1", ""))
+    setup.install_playwright(uv=uv, assume_yes=False)
+    output = capsys.readouterr().out
+    assert output.index("Installing Playwright Chromium") < output.index("downloading chromium")
+    assert output.index("downloading chromium") < output.index("download completed")
+
+
+def test_main_returns_130_on_interrupt(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(setup, "install_uv", lambda **_kwargs: (_ for _ in ()).throw(KeyboardInterrupt))
+    assert setup.main(["--yes"]) == 130
+    assert "rerun setup to repair or resume" in capsys.readouterr().err
+
+
+def test_windows_retry_command_embeds_quoted_absolute_command() -> None:
+    retry = setup._format_command(
+        [r"C:\Users\Student Name\.local\bin\uv.exe", "run", "--directory", r"C:\UIT Course Files\uit-mcp", "--no-sync", "playwright", "install", "chromium"],
+        windows=True,
+    )
+    assert retry == (
+        r'& "C:\Users\Student Name\.local\bin\uv.exe" run --directory '
+        r'"C:\UIT Course Files\uit-mcp" --no-sync playwright install chromium'
+    )

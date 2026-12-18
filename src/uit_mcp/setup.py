@@ -10,9 +10,13 @@ import argparse
 import json
 import os
 import platform
+import queue
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +28,7 @@ UV_INSTALL_URL = "https://astral.sh/uv/install.sh"
 CODEX_INSTALL_URL = "https://github.com/openai/codex"
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+TERMINATE_TIMEOUT_SECONDS = 10.0
 
 
 class SetupError(RuntimeError):
@@ -43,9 +48,18 @@ def _run(
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
     dry_run: bool = False,
+    stream_output: bool = False,
 ) -> CommandResult:
+    """Run a command, optionally forwarding live output to the user's terminal.
+
+    Captured output is suitable for machine-readable probes. Interactive tools
+    such as Playwright must use ``stream_output`` so downloads cannot appear to
+    hang with their progress trapped in a pipe.
+    """
     if dry_run:
         return CommandResult(0, "", "")
+    if stream_output:
+        return _run_streaming(command, cwd=cwd, env=env)
     try:
         process = subprocess.run(
             [str(part) for part in command],
@@ -60,6 +74,184 @@ def _run(
     except FileNotFoundError:
         return CommandResult(127, "", f"command not found: {command[0]}")
     return CommandResult(process.returncode, process.stdout.strip(), process.stderr.strip())
+
+
+def _run_streaming(
+    command: Sequence[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> CommandResult:
+    """Stream combined output while keeping the full transcript for errors."""
+    # In a real terminal, attach Playwright directly to it so native progress
+    # rendering and console behavior are unchanged. Redirected or captured
+    # sessions still get live forwarded output so logs never go silent.
+    capture = not (sys.stdout is not None and sys.stdout.isatty())
+    return _run_with_pipe(command, cwd=cwd, env=env, capture=capture)
+
+
+def _run_with_pipe(
+    command: Sequence[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    capture: bool,
+) -> CommandResult:
+    kwargs: dict[str, object] = {
+        "cwd": str(cwd or PROJECT_ROOT),
+        "env": env,
+        "stdout": subprocess.PIPE if capture else None,
+        "stderr": subprocess.STDOUT,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "bufsize": 1,
+        "creationflags": NO_WINDOW if os.name == "nt" and capture else 0,
+    }
+    if not capture:
+        # When stdout is already a terminal, forwarding it directly preserves
+        # Playwright's native progress bar and avoids pipe buffering on Windows.
+        kwargs.pop("stdout")
+        kwargs.pop("stderr")
+    if os.name != "nt":
+        # A separate group lets Ctrl+C reach setup first so it can clean up the
+        # whole child tree, including the browser downloader started by uv.
+        kwargs["start_new_session"] = True
+    try:
+        process = subprocess.Popen([str(part) for part in command], **kwargs)
+    except FileNotFoundError:
+        return CommandResult(127, "", f"command not found: {command[0]}")
+    except OSError as error:
+        return CommandResult(1, "", f"could not start {command[0]}: {error}")
+
+    if not capture:
+        try:
+            returncode = process.wait()
+        except KeyboardInterrupt:
+            print("\nInterrupt received; stopping the running download...", file=sys.stderr)
+            _terminate_process_tree(process)
+            _wait_or_kill(process)
+            raise
+        return CommandResult(returncode, "", "")
+
+    lines: queue.Queue[str | None] = queue.Queue()
+
+    def read_output() -> None:
+        assert process.stdout is not None
+        try:
+            for line in process.stdout:
+                lines.put(line)
+        finally:
+            lines.put(None)
+
+    reader = threading.Thread(target=read_output, name="uit-mcp-setup-output", daemon=True)
+    reader.start()
+    collected: list[str] = []
+    try:
+        _forward_stream(process, lines, reader, collected)
+        returncode = process.wait()
+    except KeyboardInterrupt:
+        print("\nInterrupt received; stopping the running download...", file=sys.stderr)
+        _terminate_process_tree(process)
+        _wait_or_kill(process)
+        raise
+    else:
+        reader.join(timeout=2)
+    return CommandResult(returncode, "".join(collected).strip(), "")
+
+
+def _wait_or_kill(process: subprocess.Popen[str]) -> None:
+    try:
+        process.wait(timeout=TERMINATE_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(process)
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def _forward_stream(
+    process: subprocess.Popen[str],
+    lines: queue.Queue[str | None],
+    reader: threading.Thread,
+    collected: list[str],
+) -> None:
+    while True:
+        try:
+            line = lines.get(timeout=0.2)
+        except queue.Empty:
+            if process.poll() is not None and not reader.is_alive():
+                return
+            continue
+        if line is None:
+            # Drain anything queued ahead of the sentinel before leaving.
+            while not lines.empty():
+                remaining = lines.get_nowait()
+                if remaining is not None:
+                    collected.append(remaining)
+                    _echo(remaining)
+            return
+        collected.append(line)
+        _echo(line)
+
+
+def _echo(line: str) -> None:
+    print(line, end="", flush=True)
+
+
+def _terminate_process_tree(process: subprocess.Popen[str]) -> None:
+    if process.poll() is not None:
+        return
+    if os.name == "nt":
+        _taskkill(process.pid)
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except OSError:
+        process.terminate()
+
+
+def _kill_process_tree(process: subprocess.Popen[str]) -> None:
+    if process.poll() is not None:
+        return
+    if os.name == "nt":
+        _taskkill(process.pid)
+        return
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    except OSError:
+        process.kill()
+
+
+def _taskkill(pid: int) -> None:
+    try:
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            capture_output=True,
+            text=True,
+            creationflags=NO_WINDOW,
+        )
+    except OSError:
+        pass
+
+
+def _format_command(command: Sequence[str], *, windows: bool | None = None) -> str:
+    """Format an exact, copy-pasteable command for the current platform."""
+    if windows is None:
+        windows = os.name == "nt"
+    if windows:
+        executable, *arguments = (str(part) for part in command)
+        return "& " + " ".join([
+            subprocess.list2cmdline([executable]),
+            *(subprocess.list2cmdline([argument]) for argument in arguments),
+        ])
+    return " ".join(shlex.quote(str(part)) for part in command)
 
 
 def _which(name: str, env: dict[str, str] | None = None) -> str | None:
@@ -227,14 +419,30 @@ def venv_script(name: str) -> Path:
 
 def install_playwright(*, uv: Path, assume_yes: bool, dry_run: bool = False) -> None:
     env = _project_environment(uv)
+    command = [uv, "run", "--directory", PROJECT_ROOT, "--no-sync", "playwright", "install", "chromium"]
+    if dry_run:
+        print("Would install Playwright Chromium; skipping the browser download.")
+        return
+    print("Installing Playwright Chromium.", flush=True)
+    print("This download can take several minutes on a slow connection; progress appears below.", flush=True)
     result = _run(
-        [uv, "run", "--directory", PROJECT_ROOT, "--no-sync", "playwright", "install", "chromium"],
+        command,
         env=env,
         dry_run=dry_run,
+        stream_output=True,
     )
     if result.returncode != 0:
-        detail = result.stderr or result.stdout or "Playwright browser download failed"
-        raise SetupError(f"Could not install Playwright Chromium:\n{detail}")
+        detail = result.stderr or result.stdout
+        if detail:
+            detail = f"\n{detail}\n"
+        else:
+            detail = "\nThe Playwright error is shown above.\n"
+        retry = _format_command(command)
+        raise SetupError(
+            f"Could not install Playwright Chromium (exit code {result.returncode})."
+            f"{detail}\nRetry manually:\n  {retry}"
+        )
+    print("Playwright Chromium download completed; verifying that it can launch.", flush=True)
     probe = _launch_probe(env, dry_run=dry_run)
     if probe.returncode == 0:
         return
@@ -500,6 +708,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except SetupError as error:
         print(f"\nSetup failed: {error}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print("\nSetup interrupted; rerun setup to repair or resume the installation.", file=sys.stderr)
+        return 130
     print(f"Finished in {time.monotonic() - started:.1f}s")
     return 0
 
