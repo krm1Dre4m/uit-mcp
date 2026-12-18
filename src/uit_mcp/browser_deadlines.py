@@ -23,6 +23,7 @@ from .document_storage import DocumentStorage
 from .document_service import DocumentService
 from .errors import (
     AuthenticationError,
+    DownloadRejectedError,
     DocumentError,
     MissingConfigurationError,
     MoodleClientError,
@@ -1138,6 +1139,13 @@ class BrowserDeadlineService:
                 )
                 manifest = storage.load_manifest(course_id)
                 destination = storage.destination_for(course, section, module, resource, manifest)
+                previous = manifest.entries.get(resource.source_identity)
+                if destination.exists():
+                    expected = previous.downloaded_file_sha256 if previous is not None else None
+                    if not expected or storage.sha256(destination) != expected:
+                        raise DownloadRejectedError(
+                            "destination already exists; refusing to overwrite an unrelated or modified file"
+                        )
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 temporary.replace(destination)
                 entry = storage.entry_for(course, section, module, resource, destination, status="downloaded", sha256=storage.sha256(destination))

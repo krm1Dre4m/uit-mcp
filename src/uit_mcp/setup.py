@@ -1,0 +1,508 @@
+"""Cross-platform installation, repair, and verification helpers.
+
+The shell and PowerShell installers are deliberately thin: they bootstrap uv,
+then hand off to this module so both platforms behave the same way.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Sequence
+
+
+SERVER_NAME = "uit-courses"
+UV_INSTALL_URL = "https://astral.sh/uv/install.sh"
+CODEX_INSTALL_URL = "https://github.com/openai/codex"
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+class SetupError(RuntimeError):
+    """A user-actionable setup failure."""
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+def _run(
+    command: Sequence[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    dry_run: bool = False,
+) -> CommandResult:
+    if dry_run:
+        return CommandResult(0, "", "")
+    try:
+        process = subprocess.run(
+            [str(part) for part in command],
+            cwd=str(cwd or PROJECT_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=NO_WINDOW if os.name == "nt" else 0,
+        )
+    except FileNotFoundError:
+        return CommandResult(127, "", f"command not found: {command[0]}")
+    return CommandResult(process.returncode, process.stdout.strip(), process.stderr.strip())
+
+
+def _which(name: str, env: dict[str, str] | None = None) -> str | None:
+    if env is not None:
+        return shutil.which(name, path=env.get("PATH"))
+    return shutil.which(name)
+
+
+def _suffix() -> str:
+    return ".exe" if os.name == "nt" else ""
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _user_bin_dirs(home: Path) -> list[Path]:
+    if _is_windows():
+        return [home / ".local" / "bin", home / ".cargo" / "bin"]
+    return [home / ".local" / "bin", home / ".cargo" / "bin", home / "bin"]
+
+
+def find_uv(env: dict[str, str] | None = None) -> Path | None:
+    """Find uv through PATH and its documented per-user install locations."""
+    env = env or os.environ.copy()
+    found = _which("uv", env)
+    if found:
+        return Path(found).resolve()
+    home = Path(env.get("USERPROFILE") or env.get("HOME") or Path.home())
+    candidates = [base / f"uv{_suffix()}" for base in _user_bin_dirs(home)]
+    for path in candidates:
+        if path.is_file():
+            return path.resolve()
+    return None
+
+
+def find_codex(env: dict[str, str] | None = None) -> Path | None:
+    env = env or os.environ.copy()
+    found = _which("codex", env)
+    if found:
+        return Path(found).resolve()
+    home = Path(env.get("USERPROFILE") or env.get("HOME") or Path.home())
+    for base in _user_bin_dirs(home):
+        candidate = base / f"codex{_suffix()}"
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
+
+
+def ask_yes_no(question: str, *, assume_yes: bool = False, input_fn: Callable[[str], str] = input) -> bool:
+    if assume_yes:
+        return True
+    if not sys.stdin.isatty():
+        return False
+    try:
+        answer = input_fn(f"{question} [y/N] ").strip().casefold()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    return answer in {"y", "yes"}
+
+
+def install_uv(*, assume_yes: bool, dry_run: bool = False) -> Path:
+    """Install uv after explicit consent and return the resolved executable."""
+    existing = find_uv()
+    if existing is not None:
+        return existing
+    print("uv is required to provision the project's locked Python environment.")
+    if not ask_yes_no("Install uv now using the official installer?", assume_yes=assume_yes):
+        raise SetupError(
+            "uv is not installed. Install it from https://docs.astral.sh/uv/getting-started/installation/ "
+            "and rerun this setup."
+        )
+    if dry_run:
+        return Path("<uv-not-installed>")
+    if _is_windows():
+        command = [
+            "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+            "irm https://astral.sh/uv/install.ps1 | iex",
+        ]
+    else:
+        command = ["sh", "-c", f"curl -LsSf {UV_INSTALL_URL} | sh"]
+    result = _run(command, cwd=Path.home())
+    if result.returncode != 0:
+        detail = result.stderr or result.stdout or "installer returned no detail"
+        raise SetupError(f"uv installation failed: {detail}")
+    installed = find_uv()
+    if installed is None:
+        raise SetupError(
+            "uv was installed but is not on PATH. Add ~/.local/bin (Linux) or "
+            "%USERPROFILE%\\.local\\bin (Windows) to PATH, then rerun setup."
+        )
+    return installed
+
+
+def _project_environment(uv: Path, *, offline: bool = False) -> dict[str, str]:
+    env = os.environ.copy()
+    env["UV_PROJECT_ENVIRONMENT"] = str(PROJECT_ROOT / ".venv")
+    env["UV_PYTHON_DOWNLOADS"] = "automatic"
+    dirs = [str(uv.parent), str(PROJECT_ROOT / ".venv" / ("Scripts" if _is_windows() else "bin"))]
+    existing = env.get("PATH", "")
+    env["PATH"] = os.pathsep.join([*dict.fromkeys(dirs), existing]) if existing else os.pathsep.join(dirs)
+    if offline:
+        env["UV_OFFLINE"] = "1"
+    return env
+
+
+def sync_environment(uv: Path, *, dry_run: bool = False) -> None:
+    """Provision Python and install locked runtime dependencies."""
+    if not (PROJECT_ROOT / "uv.lock").is_file():
+        raise SetupError(f"uv.lock is missing from {PROJECT_ROOT}")
+    if not (PROJECT_ROOT / ".python-version").is_file():
+        raise SetupError(f".python-version is missing from {PROJECT_ROOT}")
+    command = [uv, "sync", "--frozen", "--directory", PROJECT_ROOT]
+    result = _run(command, env=_project_environment(uv), dry_run=dry_run)
+    if result.returncode != 0:
+        detail = result.stderr or result.stdout or "uv sync failed"
+        raise SetupError(f"Could not provision Python from .python-version and uv.lock:\n{detail}")
+    if not dry_run:
+        verify_venv()
+
+
+def verify_venv() -> Path:
+    python = venv_python()
+    if not python.is_file():
+        raise SetupError(f"The virtual environment is incomplete: {python} is missing. Rerun setup.")
+    result = _run([python, "-c", "import httpx, mcp, playwright, pydantic, pypdf"])
+    if result.returncode != 0:
+        detail = result.stderr or result.stdout
+        raise SetupError(f"Runtime dependencies are incomplete. Rerun setup.\n{detail}")
+    return python
+
+
+def auth_status() -> dict[str, object]:
+    """Return the safe authentication state without printing cookies or tokens."""
+    result = _run(
+        [venv_python(), "-c",
+         "import asyncio, json\n"
+         "from uit_mcp.browser_deadlines import BrowserDeadlineService\n"
+         "from uit_mcp.config import Settings\n"
+         "async def main():\n"
+         "    service = BrowserDeadlineService(Settings.from_env())\n"
+         "    try:\n"
+         "        print(json.dumps(await service.authentication_state()))\n"
+         "    finally:\n"
+         "        await service.aclose()\n"
+         "asyncio.run(main())"],
+        env=_project_environment(find_uv() or Path("uv")),
+    )
+    if result.returncode != 0:
+        return {"state": "connection_failed", "authenticated": False}
+    try:
+        return json.loads(result.stdout.splitlines()[-1])
+    except (ValueError, IndexError):
+        return {"state": "connection_failed", "authenticated": False}
+
+
+def venv_python() -> Path:
+    return PROJECT_ROOT / ".venv" / ("Scripts/python.exe" if _is_windows() else "bin/python")
+
+
+def venv_script(name: str) -> Path:
+    return PROJECT_ROOT / ".venv" / ("Scripts" if _is_windows() else "bin") / f"{name}{_suffix()}"
+
+
+def install_playwright(*, uv: Path, assume_yes: bool, dry_run: bool = False) -> None:
+    env = _project_environment(uv)
+    result = _run(
+        [uv, "run", "--directory", PROJECT_ROOT, "--no-sync", "playwright", "install", "chromium"],
+        env=env,
+        dry_run=dry_run,
+    )
+    if result.returncode != 0:
+        detail = result.stderr or result.stdout or "Playwright browser download failed"
+        raise SetupError(f"Could not install Playwright Chromium:\n{detail}")
+    probe = _launch_probe(env, dry_run=dry_run)
+    if probe.returncode == 0:
+        return
+    detail = probe.stderr or probe.stdout
+    if _sandbox_denied(detail):
+        raise SetupError(
+            "Playwright Chromium cannot launch inside Codex's sandbox. Run setup from a normal "
+            "terminal, or approve running this setup command outside the sandbox. Do not disable "
+            f"Codex sandboxing globally.\n{detail}"
+        )
+    if dry_run or _is_windows() or not _missing_browser_libraries(detail):
+        raise SetupError(
+            "Playwright Chromium was downloaded but cannot start. "
+            f"If the browser cannot start, install its system libraries.\n{detail}"
+        )
+    missing = missing_linux_libraries() if _is_arch() else []
+    if _is_arch() and not missing:
+        raise SetupError(
+            "Playwright Chromium was downloaded but cannot start, and setup could not identify "
+            f"missing system libraries:\n{detail}\n"
+            "Install the browser's system libraries, then rerun setup."
+        )
+    if missing:
+        print("Playwright Chromium needs system libraries that are not installed:")
+        print("  " + " ".join(missing))
+    if _is_arch():
+        command = ["sudo", "pacman", "-S", "--needed", *missing]
+    else:
+        # Playwright's own helper already lives in the project environment and
+        # knows the distro-specific commands; requiring a global npx would add
+        # an unnecessary Node.js prerequisite to setup.
+        command = [venv_script("playwright"), "install-deps", "chromium"]
+    print("Suggested command: " + " ".join(command))
+    if not ask_yes_no("Install these system dependencies now?", assume_yes=assume_yes):
+        raise SetupError(
+            "Missing Playwright system libraries. Run the suggested command, then rerun setup."
+        )
+    if dry_run:
+        return
+    installed = _run(command, env=env)
+    if installed.returncode != 0:
+        detail = installed.stderr or installed.stdout
+        raise SetupError(f"System dependency installation failed:\n{detail}\nRun the suggested command manually.")
+    retry = _launch_probe(env)
+    if retry.returncode != 0:
+        detail = retry.stderr or retry.stdout
+        raise SetupError(
+            "System dependencies were installed, but Playwright Chromium still cannot start. "
+            f"Restart the terminal and rerun setup.\n{detail}"
+        )
+
+
+def _launch_probe(env: dict[str, str], *, dry_run: bool = False) -> CommandResult:
+    return _run(
+        [venv_python(), "-c", "from playwright.sync_api import sync_playwright\n"
+         "with sync_playwright() as p:\n"
+         "    browser = p.chromium.launch(headless=True)\n"
+         "    print(browser.version)\n"
+         "    browser.close()"],
+        env=env,
+        dry_run=dry_run,
+    )
+
+
+def _missing_browser_libraries(output: str) -> bool:
+    text = output.casefold()
+    return any(marker in text for marker in ("error while loading shared libraries", "missing libraries", "libgbm", "libnss"))
+
+
+def _sandbox_denied(output: str) -> bool:
+    text = output.casefold()
+    return "sandbox_host_linux" in text or ("operation not permitted" in text and "shutdown" in text)
+
+
+def _is_arch() -> bool:
+    try:
+        text = Path("/etc/os-release").read_text(encoding="utf-8").casefold()
+    except OSError:
+        return False
+    return "id=arch" in text or "id_like=arch" in text or "cachyos" in text or "manjaro" in text
+
+
+ARCH_PACKAGES = [
+    "nss", "nspr", "atk", "at-spi2-atk", "at-spi2-core", "libcups", "libdrm", "dbus",
+    "libxkbcommon", "libxcomposite", "libxdamage", "libxfixes", "libxrandr", "mesa",
+    "pango", "cairo", "alsa-lib", "libx11", "libxcb", "libxext", "libxrender",
+    "libxi", "libxtst", "libxshmfence", "gtk3",
+]
+
+
+def missing_linux_libraries() -> list[str]:
+    if platform.system() != "Linux":
+        return []
+    if not _is_arch():
+        return []
+    missing = []
+    for package in ARCH_PACKAGES:
+        result = _run(["pacman", "-Q", package])
+        if result.returncode != 0:
+            missing.append(package)
+    return missing
+
+
+def login_if_needed(*, assume_yes: bool, dry_run: bool = False) -> str:
+    """Reuse a valid session or open the headed first-login flow."""
+    if dry_run:
+        return "dry-run"
+    env = _project_environment(find_uv() or Path("uv"))
+    state = auth_status()
+    if state.get("state") == "connected":
+        print("Existing UIT authentication is valid; leaving it untouched.")
+        return "connected"
+    print(f"Saved authentication is {state.get('state', 'unavailable')}.")
+    if not ask_yes_no("Open a browser to log in to UIT Moodle now?", assume_yes=assume_yes):
+        print("Skipping login. Run 'uit-mcp-login' (Linux) or .venv\\Scripts\\uit-mcp-login.exe (Windows) later.")
+        return "skipped"
+    result = _run([venv_script("uit-mcp-login")], env=env)
+    if result.returncode != 0:
+        detail = result.stderr or result.stdout
+        raise SetupError(f"Interactive UIT login did not complete:\n{detail}")
+    state = auth_status()
+    if state.get("state") != "connected":
+        raise SetupError("UIT login finished, but the saved session could not be verified. Run uit-mcp-login again.")
+    return "connected"
+
+
+def register_codex(*, uv: Path, codex: Path, assume_yes: bool, dry_run: bool = False) -> None:
+    """Replace only the uit-courses MCP entry, preserving every other Codex setting."""
+    if not ask_yes_no(f"Register '{SERVER_NAME}' with Codex now?", assume_yes=assume_yes):
+        raise SetupError("Codex registration was skipped. Run setup again when ready.")
+    if dry_run:
+        return
+    current = _run([codex, "mcp", "get", SERVER_NAME, "--json"])
+    if current.returncode == 0:
+        try:
+            existing = json.loads(current.stdout)
+            transport = existing.get("transport", {})
+        except ValueError:
+            transport = {}
+        if (
+            str(transport.get("command", "")).casefold() == str(Path(uv).resolve()).casefold()
+            and transport.get("args") == [
+                "run", "--directory", str(PROJECT_ROOT.resolve()), "--no-sync", "uit-mcp-server",
+            ]
+            and (transport.get("env") or {}).get("UIT_MCP_BACKEND") == "browser"
+        ):
+            print(f"Codex MCP server '{SERVER_NAME}' is already registered with absolute paths.")
+            return
+    added = _run(
+        [
+            codex, "mcp", "add", SERVER_NAME,
+            "--env", "UIT_MCP_BACKEND=browser",
+            "--", uv, "run", "--directory", PROJECT_ROOT, "--no-sync", "uit-mcp-server",
+        ]
+    )
+    if added.returncode != 0:
+        detail = added.stderr or added.stdout
+        raise SetupError(f"Codex MCP registration failed:\n{detail}")
+    print(f"Registered '{SERVER_NAME}' with Codex using {uv}.")
+
+
+def verify_installation(*, uv: Path, codex: Path, dry_run: bool = False, require_authentication: bool = True) -> None:
+    if dry_run:
+        print("Dry run complete; no files were changed.")
+        return
+    verify_venv()
+    doctor_args = ["run", "--directory", PROJECT_ROOT, "--no-sync", "uit-mcp-doctor"]
+    if not require_authentication:
+        doctor_args.append("--skip-login")
+    probe = _run(
+        [uv, *doctor_args],
+        env=_project_environment(uv, offline=True),
+    )
+    if probe.returncode != 0:
+        detail = probe.stderr or probe.stdout
+        raise SetupError(f"Installation diagnostics failed:\n{detail}")
+    registered = _run([codex, "mcp", "get", SERVER_NAME, "--json"])
+    if registered.returncode != 0:
+        raise SetupError(f"Codex can no longer read the '{SERVER_NAME}' registration.")
+    try:
+        transport = json.loads(registered.stdout).get("transport", {})
+    except ValueError:
+        transport = {}
+    if transport.get("args") != [
+        "run", "--directory", str(PROJECT_ROOT.resolve()), "--no-sync", "uit-mcp-server",
+    ]:
+        raise SetupError("The Codex registration does not point at this repository. Run setup again.")
+    print("\nInstallation is ready.")
+    print(f"  Project: {PROJECT_ROOT}")
+    print(f"  uv:      {uv}")
+    print(f"  Python:  {venv_python()}")
+    print(f"  Codex:   {codex} (MCP server '{SERVER_NAME}')")
+    print("Start a new Codex session and ask: \"Which deadlines do I have this week?\"")
+
+
+def ensure_project_guidance(*, assume_yes: bool = False) -> None:
+    """Keep a standard AGENTS.md in the project and offer a user-level pointer."""
+    project_agents = PROJECT_ROOT / "AGENTS.md"
+    if not project_agents.is_file():
+        raise SetupError(f"Expected project guidance at {project_agents}. Re-clone or restore AGENTS.md.")
+    codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    user_agents = codex_home / "AGENTS.md"
+    marker = "uit-mcp: begin agent guidance"
+    block = (
+        f"\n<!-- {marker} -->\n"
+        "When the `uit-courses` MCP server is available, follow the project rules in "
+        f"`{project_agents}`: read authorized information freely; discover the real course/section "
+        "folder and ask when the destination is ambiguous; never overwrite existing files; require "
+        "explicit approval for submissions and quiz writes; never reveal authentication state, "
+        "cookies, tokens, or credentials.\n"
+        f"<!-- uit-mcp: end agent guidance -->\n"
+    )
+    if not ask_yes_no(f"Add a one-line reference to {project_agents} in {user_agents}?", assume_yes=assume_yes):
+        print("Project AGENTS.md is in place; no user-level pointer was added.")
+        return
+    try:
+        codex_home.mkdir(parents=True, exist_ok=True)
+        existing = user_agents.read_text(encoding="utf-8") if user_agents.is_file() else ""
+        if marker in existing:
+            print(f"User-level Codex guidance already references the project rules: {user_agents}")
+            return
+        temporary = user_agents.with_name(f".{user_agents.name}.uit-mcp.tmp")
+        temporary.write_text(existing.rstrip() + "\n" + block, encoding="utf-8")
+        os.replace(temporary, user_agents)
+        print(f"Added a project-guidance pointer to {user_agents}.")
+    except OSError as error:
+        # User-level guidance is a convenience. Read-only or managed Codex
+        # installations still have the project AGENTS.md and a working server.
+        print(f"Warning: could not update {user_agents}: {error}")
+        print(f"Project guidance remains available at {project_agents}.")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Install, repair, or verify uit-mcp.")
+    parser.add_argument("--yes", action="store_true", help="Accept install and registration prompts")
+    parser.add_argument("--dry-run", action="store_true", help="Report actions without changing files")
+    parser.add_argument("--skip-login", action="store_true", help="Do not open the Moodle login window")
+    parser.add_argument("--no-codex", action="store_true", help="Do not register the MCP server with Codex")
+    args = parser.parse_args(argv)
+    started = time.monotonic()
+    try:
+        print(f"uit-mcp setup in {PROJECT_ROOT}")
+        uv = install_uv(assume_yes=args.yes, dry_run=args.dry_run)
+        print(f"Using uv: {uv}")
+        codex = find_codex()
+        if codex is None:
+            raise SetupError(
+                "Codex was not found on PATH. Install Codex from "
+                f"{CODEX_INSTALL_URL}, open a new terminal, and rerun setup."
+            )
+        sync_environment(uv, dry_run=args.dry_run)
+        install_playwright(uv=uv, assume_yes=args.yes, dry_run=args.dry_run)
+        if args.skip_login:
+            print("Skipping Moodle login by request.")
+        else:
+            login_if_needed(assume_yes=args.yes, dry_run=args.dry_run)
+        if args.no_codex:
+            print("Skipping Codex registration by request.")
+        else:
+            ensure_project_guidance(assume_yes=args.yes)
+            register_codex(uv=uv, codex=codex, assume_yes=args.yes, dry_run=args.dry_run)
+        verify_installation(uv=uv, codex=codex, dry_run=args.dry_run, require_authentication=not args.skip_login)
+    except SetupError as error:
+        print(f"\nSetup failed: {error}", file=sys.stderr)
+        return 1
+    print(f"Finished in {time.monotonic() - started:.1f}s")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

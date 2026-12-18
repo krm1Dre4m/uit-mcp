@@ -815,3 +815,19 @@ def test_browser_inline_scripts_do_not_double_escape_regexes() -> None:
     assert "node.querySelector('strong')" in source
     assert "node.querySelector('[data-region=\"unread-count\"]')" in source
 
+@pytest.mark.asyncio
+async def test_browser_download_refuses_to_overwrite_unrelated_existing_file(tmp_path: Path) -> None:
+    url = "/pluginfile.php/7/lecture.txt"
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        page=_Page(b"new content"),
+        storage=DocumentStorage(tmp_path),
+    )
+    first = await service.download_resource(7, url, "lecture.txt")
+    target = tmp_path / first["local_path"]
+    target.write_bytes(b"hand-edited notes")
+
+    with pytest.raises(DocumentError, match="refusing to overwrite"):
+        await service.download_resource(7, url, "lecture.txt")
+
+    assert target.read_bytes() == b"hand-edited notes"
