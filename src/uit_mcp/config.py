@@ -17,8 +17,8 @@ class Settings(BaseModel):
 
     base_url: str = Field(default="https://courses.uit.edu.vn")
     backend_mode: Literal["rest", "browser"] = "rest"
-    auth_state_path: Path = Field(default=Path(".auth/uit-state.json"))
-    storage_root: Path = Field(default=Path("storage"))
+    auth_state_path: Path = Field(default_factory=lambda: Settings._user_data_root() / "auth-state.json")
+    storage_root: Path = Field(default_factory=lambda: Settings._user_data_root() / "storage")
     timeout_seconds: float = Field(default=20.0, gt=0, le=120)
     headless: bool = True
     submission_enabled: bool = True

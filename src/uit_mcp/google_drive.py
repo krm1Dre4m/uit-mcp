@@ -542,8 +542,12 @@ class GoogleDriveService:
                 size, digest = await self._download_file(item["file_id"], temporary)
                 if total_bytes + size > self.max_total_bytes:
                     raise DownloadRejectedError("Google Drive batch exceeded the configured total byte limit")
-                if destination.exists() and existing is None:
-                    raise DownloadRejectedError("destination already exists; refusing to overwrite an unrelated file")
+                if destination.exists():
+                    expected = existing.downloaded_file_sha256 if existing is not None else None
+                    if not expected or storage.sha256(destination) != expected:
+                        raise DownloadRejectedError(
+                            "destination already exists; refusing to overwrite an unrelated or modified file"
+                        )
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(temporary, destination)
                 temporary = None
