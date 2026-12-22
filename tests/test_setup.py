@@ -242,6 +242,30 @@ def test_setup_explicit_credential_flag_enables_login_enrollment(monkeypatch: py
     assert observed == [True]
 
 
+def test_interactive_setup_offers_credential_saving_and_forwards_yes(monkeypatch: pytest.MonkeyPatch) -> None:
+    observed: list[bool] = []
+    prompts: list[str] = []
+    _fake_setup_entry(monkeypatch, observed)
+    monkeypatch.setattr(setup, "ask_yes_no", lambda question, **_kwargs: prompts.append(question) or True)
+
+    assert setup.main(["--dry-run", "--no-codex"]) == 0
+
+    assert len(prompts) == 1 and "local OS keyring" in prompts[0]
+    assert observed == [True]
+
+
+def test_yes_setup_does_not_prompt_or_enable_credential_saving(monkeypatch: pytest.MonkeyPatch) -> None:
+    observed: list[bool] = []
+    prompts: list[str] = []
+    _fake_setup_entry(monkeypatch, observed)
+    monkeypatch.setattr(setup, "ask_yes_no", lambda question, **_kwargs: prompts.append(question) or True)
+
+    assert setup.main(["--yes", "--dry-run", "--no-codex"]) == 0
+
+    assert prompts == []
+    assert observed == [False]
+
+
 def test_setup_rejects_save_credentials_with_skip_login(monkeypatch: pytest.MonkeyPatch) -> None:
     observed: list[bool] = []
     _fake_setup_entry(monkeypatch, observed)

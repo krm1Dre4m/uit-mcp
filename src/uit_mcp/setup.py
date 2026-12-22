@@ -706,7 +706,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.skip_login:
             print("Skipping Moodle login by request.")
         else:
-            login_if_needed(assume_yes=args.yes, dry_run=args.dry_run, save_credentials=args.save_credentials)
+            save_credentials = args.save_credentials
+            if not save_credentials and not args.yes:
+                print("Optional: save your credentials in the local OS keyring for automatic re-login after session expiry.")
+                save_credentials = ask_yes_no("Save credentials in the local OS keyring?", assume_yes=False)
+            login_if_needed(assume_yes=args.yes, dry_run=args.dry_run, save_credentials=save_credentials)
         if args.no_codex:
             print("Skipping Codex registration by request.")
         else:

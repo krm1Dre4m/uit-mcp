@@ -14,13 +14,15 @@ MCP lưu phiên đăng nhập trên máy. Các lần sử dụng sau chạy trì
 
 ### Tùy chọn lưu thông tin đăng nhập
 
-Mặc định, MCP **không lưu MSSV hoặc mật khẩu**. Nếu muốn MCP tự đăng nhập lại khi phiên hết hạn, bật rõ ràng trong lúc cài đặt:
+Mặc định, MCP **không lưu MSSV hoặc mật khẩu**. Trong lần cài đặt tương tác, `./setup.sh` trên Linux hoặc `setup.ps1` trên Windows sẽ hỏi riêng liệu bạn có muốn bật tự đăng nhập lại sau khi phiên hết hạn hay không. Chọn No để giữ mặc định không lưu. Tùy chọn `--yes` không bật lưu thông tin.
+
+Bạn cũng có thể bật rõ ràng từ dòng lệnh:
 
 ```bash
 uv run --no-sync python -m uit_mcp.setup --save-credentials
 ```
 
-Hoặc chạy tiện ích đăng nhập với `uv run --no-sync uit-mcp-login --save-credentials`. Sau khi bạn hoàn tất cửa sổ đăng nhập, tiện ích sẽ hỏi MSSV và mật khẩu bằng dấu nhắc không hiển thị ký tự. Mỗi miền HTTPS SSO bên ngoài mà trình duyệt đã đi qua cần được bạn xác nhận riêng. Tùy chọn `--yes` một mình không bật lưu thông tin.
+Hoặc chạy tiện ích đăng nhập với `uv run --no-sync uit-mcp-login --save-credentials`. Sau khi bạn hoàn tất cửa sổ đăng nhập, tiện ích sẽ hỏi MSSV và mật khẩu bằng dấu nhắc không hiển thị ký tự. Mỗi miền HTTPS SSO bên ngoài mà trình duyệt đã đi qua cần được bạn xác nhận riêng.
 
 Thông tin chỉ được lưu trong keyring cục bộ của hệ điều hành. MCP không gửi chúng tới AI, telemetry, dịch vụ bí mật đám mây hay máy chủ không liên quan. Khi đăng nhập, trình duyệt gửi thông tin qua HTTPS tới các miền UIT/SSO bạn đã xác nhận. Nếu người dùng bật đồng bộ keychain của hệ điều hành, việc đồng bộ đó nằm ngoài quyền kiểm soát của MCP. Khi keyring không khả dụng hoặc bị khóa, chức năng thất bại an toàn và không ghi dự phòng ra file.
 
