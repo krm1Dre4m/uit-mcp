@@ -1409,6 +1409,19 @@ class BrowserDeadlineService:
                 storage = self._scoped_storage()
         return DocumentService(None, storage).read_stored(relative_path, max_chars=max_chars)  # type: ignore[arg-type]
 
+    async def convert_resource(self, relative_path: str) -> dict[str, object]:
+        if _is_private_relative_path(relative_path):
+            raise DocumentError("stored resource path is invalid")
+        if self._storage_is_explicit:
+            storage = self.storage
+        else:
+            async with self._lock:
+                await self.start()
+                assert self._page is not None
+                await self._establish_account(self._page)
+                storage = self._scoped_storage()
+        return DocumentService(None, storage).convert_stored(relative_path)  # type: ignore[arg-type]
+
     async def _same_origin_path(
         self, page: Page, href: str, allowed_paths: set[str], *, query_param: str = "id"
     ) -> str:

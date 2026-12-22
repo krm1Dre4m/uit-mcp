@@ -1,10 +1,19 @@
-﻿# Python
+# Python caches, testing and coverage
 __pycache__/
 *.py[cod]
-*.pyd
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Python build and packaging output
+/build/
+/dist/
+*.egg-info/
+.eggs/
 
 # Virtual environments
 .venv/
@@ -14,36 +23,43 @@ venv/
 .env
 .env.*
 !.env.example
-
-# Authentication state and local sensitive data
-.auth/
-auth-state/
-playwright/.auth/
-**/storage_state*.json
-**/session*.json
-**/cookies*.json
+/.aws/
 *.pem
 *.key
 
-# Local probe output and synchronized data
+# Browser authentication state and sensitive data
+.auth/
+auth-state/
+auth-state.json
+playwright/.auth/
+storage_state*.json
+session*.json
+cookies*.json
+
+# Local probe output, artifacts and downloaded documents
 .local/
 data/
 reports/
+storage/
+artifacts/
+*.log
+*.tmp
+*.temp
 
-# IDE / OS
+# IDE and OS files
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
 
-# Browser authentication state and downloaded documents
-auth-state.json
-storage/
-*.tmp
-*.temp
-
 # Local Sites and packaging experiments
-.agents/
 .site-work/
 plugins/
 site.tar.gz
+
+# Local agent state, temporary plans and worktrees
+.agents/
+.codex/
+.superpowers/
+docs/superpowers/
+.worktrees/

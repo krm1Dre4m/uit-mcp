@@ -496,7 +496,7 @@ async def test_mcp_registry_runtime_identity_and_async_read(tmp_path: Path, monk
     async with create_connected_server_and_client_session(server) as session:
         await session.initialize()
         names = {tool.name for tool in (await session.list_tools()).tools}
-        assert len(names) == 36
+        assert len(names) == 37
         assert {"prepare_submission", "submit_assignment", "verify_submission"} <= names
         assert "get_submission_status" in names
         assert {"list_stored_resources", "find_resources", "download_resources", "read_resources"} <= names

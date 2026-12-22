@@ -251,14 +251,19 @@ async def test_mcp_get_auth_status_exposes_connection_state_and_keeps_registry(t
     async with create_connected_server_and_client_session(server) as session:
         await session.initialize()
         tools = (await session.list_tools()).tools
-        assert len(tools) == 36
+        assert len(tools) == 40
         result = await session.call_tool("get_auth_status", {})
+        server_status = await session.call_tool("get_server_status", {})
     assert result.isError is False, result.content
     payload = result.structuredContent["result"] if "result" in result.structuredContent else result.structuredContent
     assert payload["backend"] == "browser"
     assert payload["state"] == "disconnected"
     assert payload["authenticated"] is False
     assert payload["reauthenticate_with"] == "uit-mcp-login"
+    assert server_status.isError is False
+    assert server_status.structuredContent["source_file"].endswith("/src/uit_mcp/mcp_server.py")
+    assert len(server_status.structuredContent["git_commit"]) == 40
+    assert len(server_status.structuredContent["source_fingerprint"]) == 64
 
 
 class _SyncPage:

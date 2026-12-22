@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import tempfile
 import time
 import unittest
@@ -10,6 +11,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from unittest.mock import AsyncMock
+import unicodedata
+from playwright.async_api import Error as PlaywrightError
 
 from mcp.shared.memory import create_connected_server_and_client_session
 
@@ -51,11 +54,16 @@ class MockWrites(BrowserWriteService):
         self.state = {"title": "Lab 6", "status": "No submission", "status_code": "not_submitted", "files": [],
                       "modified": "", "requirements": "Attach report", "dates": "Tomorrow"}
         self.draft = []
+        self.editable_files_on_open = None
+        self.draft_id = "draft-1"
+        self.max_files = None
+        self.preserve_attachment_fingerprint = False
         self.clicked = []
         self.snapshot = {"questions": [{"id": "question-1", "text": "Example", "controls": [
             {"id": "option-1", "type": "radio", "value": False, "label": "A", "options": []},
             {"id": "text-2", "type": "text", "value": "", "label": "", "options": []}
         ]}]}
+
 
     @asynccontextmanager
     async def session(self, *, quiz=False):
@@ -81,15 +89,37 @@ class MockWrites(BrowserWriteService):
     async def click(self, page, control):
         self.clicked.append(control.name)
         if control.name in {"Edit submission", "Add submission"}:
-            self.draft = list(self.state["files"])
+            source = self.state["files"] if self.editable_files_on_open is None else self.editable_files_on_open
+            self.draft = list(source)
         elif control.name == "Save changes":
             self.state.update(files=list(self.draft), status="Draft (not submitted)",
                               status_code="draft", modified=str(time.monotonic()))
+            if self.state.get("attachment_fingerprints") and not self.preserve_attachment_fingerprint:
+                self.state["attachment_fingerprints"] = [f"{name}:new-{time.monotonic()}" for name in self.draft]
         elif control.name == "Continue":
             self.state.update(status="Submitted for grading", status_code="submitted")
 
     async def manager_names(self, manager):
         return list(self.draft)
+
+    async def loaded_file_manager(self, page):
+        return FakeControl("filemanager")
+
+    async def manager_diagnostics(self, _manager):
+        attachments = [{
+            "name": name,
+            "normalized_name": name,
+            "identifier": f"file-{index}",
+            "size_bytes": None,
+            "size_display": None,
+        } for index, name in enumerate(self.draft)]
+        return {
+            "draft_id": self.draft_id,
+            "manager_id": "mock-manager",
+            "max_files": self.max_files,
+            "attachments": attachments,
+            "normalized_filenames": sorted(item["normalized_name"] for item in attachments),
+        }
 
     async def upload_one(self, page, manager, payload):
         assert isinstance(payload["buffer"], bytes)
@@ -97,6 +127,175 @@ class MockWrites(BrowserWriteService):
 
     async def remove_one(self, page, manager, name):
         self.draft.remove(name)
+
+
+class RemovalLocator:
+    def __init__(self, writes, selector, target=None):
+        self.writes = writes
+        self.selector = selector
+        self.name = selector
+        self.target = target
+        self.first = self
+
+    def locator(self, selector):
+        return RemovalLocator(self.writes, selector, self.target)
+
+    def filter(self, *, has_text):
+        target = getattr(has_text, "pattern", "").removeprefix("^").removesuffix("$")
+        target = re.sub(r"\\(.)", r"\1", target)
+        return RemovalLocator(self.writes, self.selector, target)
+
+    def get_by_role(self, role, *, name, exact):
+        return self.locator(f"role={role}:{name}")
+
+    def or_(self, other):
+        return RemovalLocator(self.writes, f"{self.selector}|{other.selector}", self.target)
+
+    async def count(self):
+        return self.writes.removal_count(self.selector, self.target)
+
+    async def is_enabled(self):
+        return self.writes.confirm_enabled if ".fp-dlg-butconfirm" in self.selector or "role=button:OK" in self.selector else True
+
+    async def wait_for(self, *, state, timeout=None):
+        count = await self.count()
+        if (state == "visible" and count == 0) or (state == "hidden" and count != 0):
+            raise PlaywrightError(f"synthetic wait for {state} failed: {self.selector}")
+
+    async def evaluate(self, _script):
+        return True
+
+    async def inner_text(self):
+        return "Are you sure you want to delete this file?"
+
+    async def input_value(self):
+        return self.writes.selected_name
+
+    async def evaluate_all(self, _script):
+        return self.writes.visible_buttons
+
+
+class RemovalPage(FakePage):
+    def __init__(self, writes):
+        self.writes = writes
+        self.url = ASSIGN
+        self.handlers = {}
+
+    def locator(self, selector):
+        return RemovalLocator(self.writes, selector)
+
+    def on(self, event, handler):
+        self.handlers.setdefault(event, []).append(handler)
+
+    def remove_listener(self, event, handler):
+        self.handlers[event].remove(handler)
+
+
+class RemovalManager:
+    def __init__(self, writes):
+        self.writes = writes
+
+    def locator(self, selector):
+        return RemovalLocator(self.writes, selector)
+
+
+class RemovalWrites(MockWrites):
+    def __init__(self, root):
+        super().__init__(root)
+        self.page = RemovalPage(self)
+        self.manager = RemovalManager(self)
+        self.selected_name = None
+        self.dialog_open = False
+        self.delete_control_present = True
+        self.confirm_present = True
+        self.confirm_enabled = True
+        self.keep_file = False
+        self.visible_buttons = [
+            {"text": "OK", "classes": "fp-dlg-butconfirm", "disabled": False},
+            {"text": "Cancel", "classes": "fp-dlg-butcancel", "disabled": False},
+        ]
+        self.click_steps = []
+        self.emit_diagnostics = False
+        self.native_confirmation = False
+
+    async def remove_one(self, page, manager, name):
+        return await BrowserWriteService.remove_one(self, page, manager, name)
+
+    def removal_count(self, selector, target=None):
+        if ".fp-file-delete:visible" in selector:
+            return int(self.delete_control_present and self.selected_name is not None)
+        if ".fp-dlg-butconfirm:visible" in selector or "role=button:OK" in selector:
+            return int(self.dialog_open and self.confirm_present)
+        if ".fp-filename:visible" in selector:
+            return int(target in self.draft) if target else len(self.draft)
+        if ".fp-select:visible" in selector:
+            return int(self.selected_name is not None)
+        if ".fp-dlg:visible" in selector:
+            return int(self.dialog_open)
+        if ".fp-dlg-butcancel:visible" in selector:
+            return int(self.dialog_open)
+        if "role=button:Delete" in selector:
+            return int(self.delete_control_present and self.selected_name is not None)
+        if "role=button:OK" in selector:
+            return int(self.dialog_open and self.confirm_present)
+        return 1
+
+    async def identity(self, _page):
+        return self.account
+
+    async def click(self, _page, control):
+        selector = getattr(control, "selector", control.name)
+        self.click_steps.append(selector)
+        if control.name in {"Edit submission", "Add submission"}:
+            source = self.state["files"] if self.editable_files_on_open is None else self.editable_files_on_open
+            self.draft = list(source)
+            self.page.url = ASSIGN + "&action=editsubmission"
+        elif control.name == "Save changes":
+            self.state.update(files=list(self.draft), status="Draft (not submitted)",
+                              status_code="draft", modified=str(time.monotonic()))
+        elif ".fp-filename:visible" in selector:
+            self.selected_name = control.target or (self.draft[0] if self.draft else None)
+        elif ".fp-file-delete:visible" in selector or "role=button:Delete" in selector:
+            if self.native_confirmation:
+                dialog = SimpleNamespace(type="confirm", message="Delete this file?", dismissed=False, accepted=False)
+
+                async def accept():
+                    dialog.accepted = True
+                    if self.selected_name in self.draft:
+                        self.draft.remove(self.selected_name)
+
+                async def dismiss():
+                    dialog.dismissed = True
+
+                dialog.accept = accept
+                dialog.dismiss = dismiss
+                for handler in list(self.page.handlers.get("dialog", [])):
+                    await handler(dialog)
+            else:
+                self.dialog_open = True
+            if self.emit_diagnostics:
+                request = SimpleNamespace(method="POST", url=BASE + "/repository/draftfiles_ajax.php?sesskey=secret", failure="net::ERR_CONNECTION_RESET")
+                for handler in list(self.page.handlers.get("console", [])):
+                    handler(SimpleNamespace(type="error", text="console failure"))
+                for handler in list(self.page.handlers.get("requestfailed", [])):
+                    handler(request)
+        elif ".fp-dlg-butconfirm:visible" in selector or "role=button:OK" in selector:
+            if not self.keep_file and self.selected_name in self.draft:
+                self.draft.remove(self.selected_name)
+            self.dialog_open = False
+
+    async def manager_names(self, _manager):
+        return list(self.draft)
+
+    async def loaded_file_manager(self, _page):
+        return self.manager
+
+    async def manager_diagnostics(self, _manager):
+        return {"normalized_filenames": sorted(self.draft), "attachments": []}
+
+    async def assignment_view(self, page, target):
+        page.url = target
+        return self.account, {**self.state, "files": list(self.state["files"])}
 
 
 class QuizControl(FakeControl):
@@ -168,6 +367,123 @@ class BrowserWriteTests(unittest.IsolatedAsyncioTestCase):
         (self.root / "code.zip").write_bytes(b"synthetic archive")
         self.w = MockWrites(self.root)
 
+    async def test_remove_one_reports_missing_delete_control(self):
+        w = RemovalWrites(self.root)
+        w.draft = ["old.pptx"]
+        w.delete_control_present = False
+        with self.assertRaisesRegex(WriteRejected, "delete control.*count=0"):
+            await w.remove_one(w.page, w.manager, "old.pptx")
+        self.assertEqual(w.draft, ["old.pptx"])
+        self.assertFalse(w.dialog_open)
+
+    async def test_remove_one_reports_missing_confirmation_button(self):
+        w = RemovalWrites(self.root)
+        w.draft = ["old.pptx"]
+        w.confirm_present = False
+        with self.assertRaisesRegex(WriteRejected, "confirmation button.*count=0"):
+            await w.remove_one(w.page, w.manager, "old.pptx")
+        self.assertEqual(w.draft, ["old.pptx"])
+        self.assertTrue(w.dialog_open)
+
+    async def test_remove_one_rejects_disabled_confirmation_button(self):
+        w = RemovalWrites(self.root)
+        w.draft = ["old.pptx"]
+        w.confirm_enabled = False
+        with self.assertRaisesRegex(WriteRejected, "confirmation button.*disabled"):
+            await w.remove_one(w.page, w.manager, "old.pptx")
+        self.assertEqual(w.draft, ["old.pptx"])
+
+    async def test_remove_one_opens_confirmation_and_uses_stable_moodle_selector(self):
+        w = RemovalWrites(self.root)
+        w.draft = ["old.pptx"]
+        result = await w.remove_one(w.page, w.manager, "old.pptx")
+        self.assertTrue(any(".fp-dlg-butconfirm:visible" in selector for selector in w.click_steps))
+        self.assertEqual(result, [])
+        self.assertFalse(w.dialog_open)
+
+    async def test_remove_one_verifies_filename_disappeared(self):
+        w = RemovalWrites(self.root)
+        w.draft = ["old.pptx"]
+        result = await w.remove_one(w.page, w.manager, "old.pptx")
+        self.assertNotIn("old.pptx", result)
+        self.assertNotIn("old.pptx", await w.manager_names(w.manager))
+
+    async def test_remove_one_reports_filename_still_visible_after_confirmation(self):
+        w = RemovalWrites(self.root)
+        w.draft = ["old.pptx"]
+        w.keep_file = True
+        with self.assertRaisesRegex(WriteRejected, "confirmed delete.*filename remains visible"):
+            await w.remove_one(w.page, w.manager, "old.pptx")
+
+    async def test_removal_step_error_is_preserved_inside_session_wrapper(self):
+        class SessionWrappedRemoval(RemovalWrites):
+            @asynccontextmanager
+            async def session(self, *, quiz=False):
+                try:
+                    yield self.page
+                except PlaywrightError:
+                    raise WriteRejected("Moodle interaction failed; outcome may be unknown") from None
+
+            async def remove_one(self, page, manager, name):
+                raise PlaywrightError("synthetic delete-control timeout")
+
+        w = SessionWrappedRemoval(self.root)
+        w.state.update(status="Submitted for grading", status_code="submitted",
+                       files=["old.pptx"], modified="before")
+        approval_id = w.remember("assignment_file_removal", ASSIGN, w.account,
+                                 {**w.state, "files": ["old.pptx"]},
+                                 {"filename": "old.pptx", "draft_files": ["old.pptx"]})
+        with self.assertRaisesRegex(WriteRejected, "during removing attachment old.pptx") as caught:
+            await w.remove_submission_file(approval_id, True)
+        self.assertNotIn("outcome may be unknown", str(caught.exception))
+
+    async def test_diagnostic_returns_ui_details_without_confirming(self):
+        w = RemovalWrites(self.root)
+        w.state.update(status="Submitted for grading", status_code="submitted",
+                       files=["old.pptx"], modified="before")
+        w.editable_files_on_open = ["old.pptx"]
+        result = await w.diagnose_submission_file_removal(ASSIGN, "old.pptx")
+        self.assertEqual(result["assignment_url"], ASSIGN)
+        self.assertEqual(result["visible_file_manager_filenames"], ["old.pptx"])
+        self.assertEqual(result["selected_filename"], "old.pptx")
+        self.assertEqual(result["selected_container_count"], 1)
+        self.assertEqual(result["delete_control_count"], 1)
+        self.assertIn("Are you sure", result["confirmation_dialog_text"])
+        self.assertEqual(result["visible_confirmation_buttons"][0]["classes"], "fp-dlg-butconfirm")
+        self.assertEqual(result["current_page_url"], ASSIGN + "&action=editsubmission")
+        self.assertTrue(result["steps"][-1]["status"] == "stopped_before_confirmation")
+        self.assertEqual(w.draft, ["old.pptx"])
+        self.assertTrue(w.dialog_open)
+
+    async def test_diagnostic_collects_console_and_failed_request_without_sensitive_query(self):
+        w = RemovalWrites(self.root)
+        w.state.update(status="Submitted for grading", status_code="submitted",
+                       files=["old.pptx"], modified="before")
+        w.editable_files_on_open = ["old.pptx"]
+        w.emit_diagnostics = True
+        result = await w.diagnose_submission_file_removal(ASSIGN, "old.pptx")
+        self.assertEqual(result["console_errors"], ["console failure"])
+        self.assertEqual(result["failed_network_requests"][0]["failure"], "net::ERR_CONNECTION_RESET")
+        self.assertNotIn("sesskey", result["failed_network_requests"][0]["url"])
+
+    async def test_diagnostic_captures_and_dismisses_native_confirmation(self):
+        w = RemovalWrites(self.root)
+        w.native_confirmation = True
+        w.state.update(status="Submitted for grading", status_code="submitted",
+                       files=["old.pptx"], modified="before")
+        w.editable_files_on_open = ["old.pptx"]
+        result = await w.diagnose_submission_file_removal(ASSIGN, "old.pptx")
+        self.assertEqual(result["native_dialogs"], [{"type": "confirm", "message": "Delete this file?"}])
+        self.assertEqual(result["steps"][-1]["status"], "stopped_before_confirmation")
+        self.assertEqual(w.draft, ["old.pptx"])
+
+    async def test_remove_one_accepts_native_moodle_confirmation_after_approval(self):
+        w = RemovalWrites(self.root)
+        w.native_confirmation = True
+        w.draft = ["old.pptx"]
+        self.assertEqual(await w.remove_one(w.page, w.manager, "old.pptx"), [])
+        self.assertEqual(w.draft, [])
+
     async def test_pre_action_check_runs_once_and_does_not_recover_mid_write(self):
         from asyncio import Lock
         from uit_mcp.browser_writes import PlaywrightError as BrowserPlaywrightError
@@ -195,7 +511,7 @@ class BrowserWriteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_prepare_no_writes_and_confirmed_file_roundtrip(self):
         prepared = await self.w.prepare_submission(ASSIGN, ["report.pdf", "code.zip"])
-        self.assertEqual(self.w.clicked, [])
+        self.assertEqual(self.w.clicked, ["Add submission"])
         with self.assertRaisesRegex(WriteRejected, "approval"):
             await self.w.submit_assignment(prepared["approval_id"], False)
         result = await self.w.submit_assignment(prepared["approval_id"], True)
@@ -224,6 +540,309 @@ class BrowserWriteTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(WriteRejected, "explicit replacement"):
             await self.w.prepare_submission(ASSIGN, ["code.zip"])
 
+    async def test_replace_uses_editable_draft_baseline_not_saved_attachment_names(self):
+        # Moodle can show a submitted attachment on the overview while its edit
+        # form starts from an empty draft file area. These are distinct states.
+        self.w.state.update(status="Submitted for grading", status_code="submitted",
+                            files=["omml-equations-fixture.pptx"], modified="submitted")
+        self.w.editable_files_on_open = []
+        prepared = await self.w.prepare_submission(ASSIGN, ["report.pdf"], "replace")
+        result = await self.w.submit_assignment(prepared["approval_id"], True)
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["files"], ["report.pdf"])
+        self.assertNotIn("omml-equations-fixture.pptx", result["files"])
+
+    async def test_replace_rejects_concurrent_edit_to_the_editable_draft(self):
+        self.w.state.update(status="Submitted for grading", status_code="submitted",
+                            files=["saved.pdf"], modified="submitted")
+        self.w.editable_files_on_open = ["draft-baseline.pdf"]
+        prepared = await self.w.prepare_submission(ASSIGN, ["report.pdf"], "replace")
+        self.w.editable_files_on_open = ["concurrent-edit.pdf"]
+        with self.assertRaisesRegex(WriteRejected, "draft changed"):
+            await self.w.submit_assignment(prepared["approval_id"], True)
+        self.assertNotIn("Save changes", self.w.clicked)
+        self.assertEqual(self.w.draft, ["concurrent-edit.pdf"])
+
+    async def test_replacement_uploads_and_verifies_new_file_before_removing_old(self):
+        class OrderedWrites(MockWrites):
+            def __init__(self, root):
+                super().__init__(root)
+                self.operations = []
+
+            async def upload_one(self, page, manager, payload):
+                self.operations.append(f"upload:{payload['name']}")
+                await super().upload_one(page, manager, payload)
+
+            async def manager_names(self, manager):
+                names = await super().manager_names(manager)
+                if "report.pdf" in names:
+                    self.operations.append("verify:report.pdf")
+                return names
+
+            async def remove_one(self, page, manager, name):
+                if "verify:report.pdf" not in self.operations:
+                    raise AssertionError("old attachment was removed before replacement verification")
+                self.assert_new_file_visible(name)
+                self.operations.append(f"remove:{name}")
+                await super().remove_one(page, manager, name)
+
+            def assert_new_file_visible(self, old_name):
+                if old_name == "old.pptx" and "report.pdf" not in self.draft:
+                    raise AssertionError("old attachment was removed before replacement was visible")
+
+        w = OrderedWrites(self.root)
+        w.state.update(status="Submitted for grading", status_code="submitted",
+                       files=["old.pptx"], modified="submitted")
+        w.editable_files_on_open = ["old.pptx"]
+        prepared = await w.prepare_submission(ASSIGN, ["report.pdf"], "replace")
+
+        result = await w.submit_assignment(prepared["approval_id"], True)
+
+        self.assertTrue(result["verified"])
+        self.assertEqual(w.operations, ["upload:report.pdf", "verify:report.pdf",
+                                        "verify:report.pdf", "verify:report.pdf",
+                                        "remove:old.pptx", "verify:report.pdf",
+                                        "verify:report.pdf"])
+
+    async def test_upload_failure_keeps_original_editable_attachment_and_skips_save(self):
+        class UploadTimeoutWrites(MockWrites):
+            async def upload_one(self, page, manager, payload):
+                raise PlaywrightError("synthetic timeout with potentially sensitive browser details")
+
+        w = UploadTimeoutWrites(self.root)
+        w.state.update(status="Submitted for grading", status_code="submitted",
+                       files=["old.pptx"], modified="submitted")
+        w.editable_files_on_open = ["old.pptx"]
+        prepared = await w.prepare_submission(ASSIGN, ["report.pdf"], "replace")
+
+        with self.assertRaises(WriteRejected) as caught:
+            await w.submit_assignment(prepared["approval_id"], True)
+
+        self.assertIn("during uploading staged attachment report.pdf", str(caught.exception))
+        self.assertIn("last completed step: reading editable file list before upload", str(caught.exception))
+        self.assertNotIn("synthetic timeout", str(caught.exception))
+        self.assertEqual(w.draft, ["old.pptx"])
+        self.assertNotIn("Save changes", w.clicked)
+
+    async def test_unverified_upload_does_not_remove_original_or_save(self):
+        class MissingUploadWrites(MockWrites):
+            async def upload_one(self, page, manager, payload):
+                return None
+
+        w = MissingUploadWrites(self.root)
+        w.state.update(status="Submitted for grading", status_code="submitted",
+                       files=["old.pptx"], modified="submitted")
+        w.editable_files_on_open = ["old.pptx"]
+        prepared = await w.prepare_submission(ASSIGN, ["report.pdf"], "replace")
+
+        with self.assertRaisesRegex(WriteRejected, "not independently visible"):
+            await w.submit_assignment(prepared["approval_id"], True)
+
+        self.assertEqual(w.draft, ["old.pptx"])
+        self.assertNotIn("Save changes", w.clicked)
+
+    async def test_explicit_moodle_file_count_limit_uses_remove_first_fallback(self):
+        class OrderedWrites(MockWrites):
+            def __init__(self, root):
+                super().__init__(root)
+                self.operations = []
+
+            async def upload_one(self, page, manager, payload):
+                self.operations.append(f"upload:{payload['name']}")
+                await super().upload_one(page, manager, payload)
+
+            async def remove_one(self, page, manager, name):
+                self.operations.append(f"remove:{name}")
+                await super().remove_one(page, manager, name)
+
+        w = OrderedWrites(self.root)
+        w.state.update(status="Submitted for grading", status_code="submitted",
+                       files=["old.pptx"], modified="submitted")
+        w.editable_files_on_open = ["old.pptx"]
+        w.max_files = 1
+        prepared = await w.prepare_submission(ASSIGN, ["report.pdf"], "replace")
+
+        result = await w.submit_assignment(prepared["approval_id"], True)
+
+        self.assertTrue(result["verified"])
+        self.assertEqual(w.operations, ["remove:old.pptx", "upload:report.pdf"])
+
+    async def test_draft_mismatch_error_contains_prepared_observed_and_exact_comparison_fields(self):
+        self.w.state.update(status="Submitted for grading", status_code="submitted",
+                            files=["omml-equations-fixture.pptx"], modified="submitted")
+        self.w.editable_files_on_open = ["omml-equations-fixture.pptx"]
+        prepared = await self.w.prepare_submission(ASSIGN, ["report.pdf"], "replace")
+        self.w.editable_files_on_open = ["concurrently-added.pdf"]
+        with self.assertRaises(WriteRejected) as caught:
+            await self.w.submit_assignment(prepared["approval_id"], True)
+        message = str(caught.exception)
+        self.assertIn('"fields":["normalized_filenames"]', message)
+        self.assertIn('"prepared":["omml-equations-fixture.pptx"]', message)
+        self.assertIn('"observed":["concurrently-added.pdf"]', message)
+        self.assertIn('"identifier":"file-0"', message)
+
+    async def test_manager_diagnostics_include_draft_and_file_identity_and_size(self):
+        class Manager:
+            async def evaluate(self, _script):
+                return {
+                    "draft_id": "73051",
+                    "manager_id": "filemanager-1",
+                    "max_files": 4,
+                    "attachments": [{
+                        "name": " cafe\u0301.pptx ",
+                        "identifier": "file-991",
+                        "size_bytes": 16373768,
+                        "size_display": "15.6 MB",
+                    }],
+                }
+
+        result = await BrowserWriteService.manager_diagnostics(self.w, Manager())
+        self.assertEqual(result["draft_id"], "73051")
+        self.assertEqual(result["attachments"], [{
+            "name": "café.pptx", "normalized_name": "café.pptx",
+            "identifier": "file-991", "size_bytes": 16373768,
+            "size_display": "15.6 MB",
+        }])
+        self.assertEqual(result["max_files"], 4)
+        self.assertEqual(result["normalized_filenames"], ["café.pptx"])
+
+    async def test_manager_diagnostics_include_visible_filenames_without_fp_file_wrapper(self):
+        class FilenameLocator:
+            async def evaluate_all(self, _script):
+                return ["RL and RefCons — reorganized lecture.pptx"]
+
+        class Manager:
+            def locator(self, _selector):
+                return FilenameLocator()
+
+            async def evaluate(self, _script):
+                return {
+                    "draft_id": None,
+                    "manager_id": "filemanager-1",
+                    "max_files": None,
+                    "attachments": [],
+                }
+
+        service = BrowserWriteService(SimpleNamespace(settings=Settings(
+            base_url=BASE, backend_mode="browser", submission_enabled=False,
+        )))
+        result = await service.manager_diagnostics(Manager())
+
+        self.assertEqual(result["normalized_filenames"], ["RL and RefCons — reorganized lecture.pptx"])
+        self.assertEqual(result["attachments"][0]["size_bytes"], None)
+
+    async def test_stable_manager_names_wait_for_delayed_moodle_file_list(self):
+        class DelayedWrites(BrowserWriteService):
+            def __init__(self):
+                self.settings = Settings(base_url=BASE, backend_mode="browser", timeout_seconds=2)
+                self.polls = 0
+
+            async def manager_names(self, _manager):
+                self.polls += 1
+                return [] if self.polls < 3 else ["RL and RefCons — reorganized lecture.pptx"]
+
+        service = DelayedWrites()
+
+        names = await service._stable_manager_names(object())
+
+        self.assertEqual(names, ["RL and RefCons — reorganized lecture.pptx"])
+        self.assertGreaterEqual(service.polls, 7)
+
+    async def test_reopened_form_draft_id_regeneration_is_reported_but_not_a_file_conflict(self):
+        class RegeneratingDraftManager(MockWrites):
+            def __init__(self, root):
+                super().__init__(root)
+                self.manager_open_count = 0
+
+            async def manager_diagnostics(self, _manager):
+                self.manager_open_count += 1
+                draft_id = "73051" if self.manager_open_count == 1 else "88420"
+                return {
+                    "draft_id": draft_id,
+                    "manager_id": "submission-files",
+                    "attachments": [{
+                        "name": "existing.pptx", "normalized_name": "existing.pptx",
+                        "identifier": "file-991", "size_bytes": 16373768,
+                        "size_display": "15.6 MB",
+                    }],
+                    "normalized_filenames": ["existing.pptx"],
+                }
+
+        self.w = RegeneratingDraftManager(self.root)
+        self.w.state.update(status="Submitted for grading", status_code="submitted",
+                            files=["existing.pptx"], modified="submitted")
+        self.w.editable_files_on_open = ["existing.pptx"]
+        prepared = await self.w.prepare_submission(ASSIGN, ["report.pdf"], "replace")
+        result = await self.w.submit_assignment(prepared["approval_id"], True)
+        self.assertTrue(result["verified"])
+        self.assertEqual(prepared["draft_diagnostics"]["draft_id"], "73051")
+        self.assertEqual(result["draft_diagnostics"]["observed"]["draft_id"], "88420")
+        self.assertNotEqual(prepared["draft_diagnostics"]["draft_id"], result["draft_diagnostics"]["observed"]["draft_id"])
+        self.assertEqual(result["draft_diagnostics"]["comparison"]["fields"], ["normalized_filenames"])
+
+    async def test_same_name_attachment_identity_change_invalidates_prepared_approval(self):
+        self.w.state.update(status="Submitted for grading", status_code="submitted",
+                            files=["lecture.pptx"], attachment_fingerprints=["lecture.pptx:old"])
+        self.w.editable_files_on_open = ["lecture.pptx"]
+        prepared = await self.w.prepare_submission(ASSIGN, ["report.pdf"], "replace")
+        self.w.state["attachment_fingerprints"] = ["lecture.pptx:concurrent"]
+        with self.assertRaisesRegex(WriteRejected, "changed"):
+            await self.w.submit_assignment(prepared["approval_id"], True)
+        self.assertNotIn("Save changes", self.w.clicked)
+
+    async def test_same_name_replace_requires_new_saved_attachment_identity(self):
+        self.w.state.update(status="Draft (not submitted)", status_code="draft",
+                            files=["report.pdf"], modified="before",
+                            attachment_fingerprints=["report.pdf:old"])
+        self.w.editable_files_on_open = ["report.pdf"]
+        prepared = await self.w.prepare_submission(ASSIGN, ["report.pdf"], "replace")
+        result = await self.w.submit_assignment(prepared["approval_id"], True)
+        self.assertTrue(result["verified"])
+
+        stale = MockWrites(self.root)
+        stale.state.update(status="Draft (not submitted)", status_code="draft",
+                           files=["report.pdf"], modified="before",
+                           attachment_fingerprints=["report.pdf:old"])
+        stale.editable_files_on_open = ["report.pdf"]
+        stale.preserve_attachment_fingerprint = True
+        plan = await stale.prepare_submission(ASSIGN, ["report.pdf"], "replace")
+        result = await stale.submit_assignment(plan["approval_id"], True)
+        self.assertFalse(result["verified"])
+
+    def test_upload_filename_normalization_rejects_unicode_equivalent_duplicates(self):
+        composed = "caf\u00e9.pdf"
+        decomposed = unicodedata.normalize("NFD", composed)
+        (self.root / composed).write_bytes(b"a")
+        (self.root / decomposed).write_bytes(b"b")
+        with self.assertRaisesRegex(WriteRejected, "duplicate basename"):
+            read_uploads(self.root, [composed, decomposed])
+
+    def test_upload_filename_is_normalized_in_prepared_payload(self):
+        decomposed = unicodedata.normalize("NFD", "café.pptx")
+        (self.root / decomposed).write_bytes(b"valid fixture")
+        files, payloads = read_uploads(self.root, [decomposed])
+        self.assertEqual(files[0].name, "café.pptx")
+        self.assertEqual(payloads[0]["name"], "café.pptx")
+
+    def test_attachment_path_fingerprint_changes_for_same_name_replacement(self):
+        identity = self.w._attachment_identity
+        first = identity("/pluginfile.php/102110/assignsubmission_file/submission_files/100/file.pptx")
+        second = identity("/pluginfile.php/102110/assignsubmission_file/submission_files/101/file.pptx")
+        self.assertNotEqual(first, second)
+        self.assertEqual(first, identity("https://courses.example.test/pluginfile.php/102110/assignsubmission_file/submission_files/100/file.pptx?forcedownload=1"))
+
+    async def test_manager_filename_normalization_ignores_unicode_composition_only(self):
+        from uit_mcp.browser_writes import normalize_filename
+        self.assertEqual(normalize_filename("cafe\u0301.pptx"), "caf\u00e9.pptx")
+
+    def test_browser_write_service_initializes_missing_staging_root(self):
+        from uit_mcp.browser_writes import BrowserWriteService
+        root = self.root / "new-submit-root"
+        BrowserWriteService(SimpleNamespace(settings=Settings(
+            base_url=BASE, backend_mode="browser", submission_root=root,
+        )))
+        self.assertTrue(root.is_dir())
+
     async def test_changed_file_or_assignment_or_account_prevents_writes(self):
         for change in ("file", "account", "state", "auth"):
             with self.subTest(change=change):
@@ -239,14 +858,14 @@ class BrowserWriteTests(unittest.IsolatedAsyncioTestCase):
                     w.browser._loaded_auth_signature = "replaced"
                 with self.assertRaises(WriteRejected):
                     await w.submit_assignment(plan["approval_id"], True)
-                self.assertEqual(w.clicked, [])
+                self.assertEqual(w.clicked, ["Add submission"])
 
     async def test_expired_plan(self):
         plan = await self.w.prepare_submission(ASSIGN, ["report.pdf"])
         self.w.plans[plan["approval_id"]].expires = time.monotonic() - 1
         with self.assertRaises(WriteRejected):
             await self.w.submit_assignment(plan["approval_id"], True)
-        self.assertEqual(self.w.clicked, [])
+        self.assertEqual(self.w.clicked, ["Add submission"])
 
     async def test_quiz_authorization_and_explicit_answer_validation(self):
         with self.assertRaisesRegex(WriteRejected, "permitted"):
@@ -319,6 +938,8 @@ class BrowserWriteTests(unittest.IsolatedAsyncioTestCase):
             stream.truncate(50 * 1024 * 1024 + 1)
         with self.assertRaises(WriteRejected):
             read_uploads(self.root, ["huge.bin"])
+        with self.assertRaisesRegex(WriteRejected, "staging directory does not exist"):
+            read_uploads(self.root / "missing-staging-root", ["report.pdf"])
         if hasattr(Path, "symlink_to"):
             try:
                 (self.root / "link.pdf").symlink_to(self.root / "report.pdf")
@@ -365,6 +986,7 @@ class BrowserWriteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_registry_default_and_opt_out(self):
         expected = {"prepare_submission", "submit_assignment", "verify_submission",
+                    "diagnose_submission_file_removal", "prepare_submission_file_removal", "remove_submission_file",
                     "prepare_quiz_action", "execute_quiz_action", "get_quiz_questions"}
         baseline_names = None
         for enabled in (False, True):
@@ -381,7 +1003,8 @@ class BrowserWriteTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(names, baseline_names | expected)
                 self.assertEqual(names & expected, expected if enabled else set())
                 self.assertEqual({t.name for t in tools if not t.annotations.readOnlyHint},
-                                 {"submit_assignment", "execute_quiz_action"} if enabled else set())
+                                 {"convert_resource", "submit_assignment", "remove_submission_file", "execute_quiz_action"}
+                                 if enabled else {"convert_resource"})
                 status = (await session.call_tool("get_capabilities", {})).structuredContent
                 self.assertEqual(status["read_only"], not enabled)
 

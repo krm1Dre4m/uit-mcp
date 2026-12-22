@@ -37,8 +37,12 @@ async def test_mcp_sdk_in_memory_transport_lists_only_specific_read_tools(tmp_pa
         assert names == {
             "list_enrolled_courses", "get_course_contents", "get_assignments", "get_deadlines",
             "get_announcements", "get_grades", "download_course_documents",
+            "convert_resource",
         }
-        assert all(tool.annotations.readOnlyHint is True for tool in tools)
+        assert all(tool.annotations.readOnlyHint is True for tool in tools if tool.name != "convert_resource")
+        conversion = next(tool for tool in tools if tool.name == "convert_resource")
+        assert conversion.annotations.readOnlyHint is False
+        assert conversion.annotations.destructiveHint is False
         result = await session.call_tool("get_assignments", {"course_id": 10})
     assert result.isError is False
     assert result.structuredContent == {"result": [{"id": 4, "course_id": 10, "name": "Essay", "intro": None, "due_at": None, "cutoff_at": None, "no_submissions": None, "grading_due_at": None}]}
