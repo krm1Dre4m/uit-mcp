@@ -333,10 +333,36 @@ def test_save_interactive_auth_state_writes_atomically_and_leaves_no_temp(tmp_pa
     storage: list[str] = []
     page = _SyncPage()
     _install_sync_login(monkeypatch, page, storage)
+    import os
+    published_modes = []
+    real_replace = os.replace
+
+    def check_private_before_publish(source, destination):
+        published_modes.append(Path(source).stat().st_mode & 0o777)
+        real_replace(source, destination)
+
+    monkeypatch.setattr(auth_module.os, "replace", check_private_before_publish)
     saved = auth_module.save_interactive_auth_state(Settings(auth_state_path=path))
     assert saved == path
     assert path.read_text(encoding="utf-8") == "{}"
+    assert published_modes == [0o600]
     assert len(storage) == 1 and storage[0] != str(path)
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_save_interactive_auth_state_fails_closed_if_private_mode_cannot_be_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "state.json"
+    path.write_text("old", encoding="utf-8")
+    page = _SyncPage()
+    _install_sync_login(monkeypatch, page, [])
+
+    def deny_chmod(*_args, **_kwargs):
+        raise OSError("permission update denied")
+
+    monkeypatch.setattr(auth_module.os, "chmod", deny_chmod)
+    with pytest.raises(OSError):
+        auth_module.save_interactive_auth_state(Settings(auth_state_path=path))
+    assert path.read_text(encoding="utf-8") == "old"
     assert list(tmp_path.glob("*.tmp")) == []
 
 

@@ -104,16 +104,13 @@ def save_interactive_auth_state(settings: Settings, *, save_credentials: bool = 
                     browser.close()
                 except Exception:
                     pass
+        os.chmod(temporary, 0o600)
         os.replace(temporary, settings.auth_state_path)
     finally:
         try:
             temporary.unlink(missing_ok=True)
         except OSError:
             pass
-    try:
-        settings.auth_state_path.chmod(0o600)
-    except OSError:
-        pass
     return settings.auth_state_path
 
 
