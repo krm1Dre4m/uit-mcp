@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from playwright.async_api import Page
 
@@ -71,6 +71,13 @@ class CredentialReauthService:
             password = page.locator(_PASSWORD_SELECTOR)
             submit = page.locator(_SUBMIT_SELECTOR)
             if await username.count() != 1 or await password.count() != 1 or await submit.count() != 1:
+                return False
+            forms = page.locator("form")
+            if await forms.count() != 1:
+                return False
+            action = await forms.first.get_attribute("action")
+            target_origin = self._origin(urljoin(page.url, action or page.url))
+            if target_origin is None or target_origin not in credentials.confirmed_origins:
                 return False
             for control in (username, password, submit):
                 if not await control.is_visible():

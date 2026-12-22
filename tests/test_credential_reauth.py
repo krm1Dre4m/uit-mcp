@@ -31,18 +31,24 @@ class FakeLocator:
     async def inner_text(self, timeout=None):
         return self.page.body_text
 
+    async def get_attribute(self, name):
+        return self.page.form_action if self.kind == "form" and name == "action" else None
+
 
 class FakePage:
     def __init__(self, url, *, counts=None, after_submit_url="https://courses.uit.edu.vn/my/"):
         self.url = url
         self.after_submit_url = after_submit_url
-        self.counts = counts or {"username": 1, "password": 1, "submit": 1, "logout": 1}
+        self.counts = counts or {"username": 1, "password": 1, "submit": 1, "logout": 1, "form": 1}
         self.fills = []
         self.clicks = 0
         self.body_text = ""
+        self.form_action = ""
 
     def locator(self, selector):
-        if "username" in selector or "username" == selector:
+        if selector == "form":
+            kind = "form"
+        elif "username" in selector or "username" == selector:
             kind = "username"
         elif "password" in selector:
             kind = "password"
@@ -103,6 +109,15 @@ async def test_reauthenticates_on_confirmed_external_sso_origin():
 
     assert await service(store).reauthenticate(page) is True
     assert page.clicks == 1
+
+
+@pytest.mark.asyncio
+async def test_does_not_fill_form_that_posts_to_unconfirmed_origin():
+    page = FakePage("https://courses.uit.edu.vn/login/index.php")
+    page.form_action = "https://collector.example.test/submit"
+    assert await service(Store(credentials())).reauthenticate(page) is False
+    assert page.fills == []
+    assert page.clicks == 0
 
 
 @pytest.mark.parametrize("url", ["https://unknown.example/login", "http://courses.uit.edu.vn/login"])

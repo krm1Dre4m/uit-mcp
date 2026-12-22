@@ -112,3 +112,7 @@ codex mcp list --json
 ```
 
 Open a new Codex session from a different folder and ask it to call `get_auth_status`. Because Windows was not run on a clean machine, report any failure with the PowerShell output and `codex mcp get uit-courses --json` (redact personal paths if needed).
+
+## Optional automatic reauthentication
+
+Enable credential saving explicitly with `uv run --no-sync python -m uit_mcp.setup --save-credentials` and complete the visible UIT login. Windows credential recovery requires the local Windows Credential Manager backend. If it is unavailable, enrollment and recovery stop without writing credentials to a file. Check or remove the saved entry with `uv run --no-sync uit-mcp-login --credential-status` or `uv run --no-sync uit-mcp-login --disable-saved-credentials`. See [authentication setup](AUTHENTICATION.md) for local storage and confirmed SSO-origin details.

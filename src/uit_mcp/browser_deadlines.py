@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import inspect
+import os
 import re
 import sys
 import time
@@ -21,6 +22,8 @@ from .config import Settings
 from .course_models import ActivityType, Course, CourseModule, CourseSection, DownloadReference, ResourceMetadata, classify_activity
 from .document_storage import DocumentStorage
 from .document_service import DocumentService
+from .credential_reauth import CredentialReauthService
+from .credential_store import KeyringCredentialStore
 from .errors import (
     AuthenticationError,
     DownloadRejectedError,
@@ -348,7 +351,8 @@ def parse_timeline_html(html: str, *, base_url: str) -> list[BrowserDeadline]:
 class BrowserDeadlineService:
     """Read assignment deadlines from Moodle's rendered dashboard timeline."""
 
-    def __init__(self, settings: Settings, *, page: Page | None = None, storage: DocumentStorage | None = None) -> None:
+    def __init__(self, settings: Settings, *, page: Page | None = None, storage: DocumentStorage | None = None,
+                 credential_reauth: CredentialReauthService | None = None) -> None:
         self.settings = settings
         self._page = page
         self._owns_page = page is None
@@ -360,6 +364,7 @@ class BrowserDeadlineService:
         self.storage = storage or DocumentStorage(settings.storage_root)
         self._account_id: str | None = None
         self._loaded_auth_signature: str | None = None
+        self.credential_reauth = credential_reauth or CredentialReauthService(KeyringCredentialStore(), settings)
 
     def set_account_id(self, value: str | None) -> None:
         """Set a non-secret account scope identifier for browser storage; fail closed if absent."""
@@ -480,6 +485,40 @@ class BrowserDeadlineService:
             raise BrowserSessionExpiredError(_SESSION_EXPIRED_MESSAGE)
         if expected_path is not None and urlsplit(page.url).path != expected_path:
             raise BrowserRenderingError(f"Moodle navigation left the expected page ({urlsplit(page.url).path})")
+
+    async def pre_action_session_check(self, page: Page) -> None:
+        """Recover an expired session before a read or write action starts."""
+        if await self._session_is_authenticated(page):
+            return
+        try:
+            await page.goto(f"{self.settings.base_url}/my/", wait_until="domcontentloaded",
+                            timeout=int(self.settings.timeout_seconds * 1000))
+        except PlaywrightError:
+            raise BrowserSessionExpiredError(_SESSION_EXPIRED_MESSAGE) from None
+        if await self._session_is_authenticated(page):
+            return
+        if not await self.credential_reauth.reauthenticate(page):
+            raise BrowserSessionExpiredError(_SESSION_EXPIRED_MESSAGE)
+        context = getattr(page, "context", None)
+        storage_state = getattr(context, "storage_state", None)
+        if storage_state is None:
+            raise BrowserSessionExpiredError(_SESSION_EXPIRED_MESSAGE)
+        destination = self.settings.auth_state_path
+        temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            await storage_state(path=str(temporary))
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, destination)
+        except Exception:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise BrowserSessionExpiredError(_SESSION_EXPIRED_MESSAGE) from None
+        self._loaded_auth_signature = self._auth_state_signature()
+        self._account_id = None
+        await self._remember_account(page)
 
 
     async def authentication_state(self) -> dict[str, object]:
@@ -696,6 +735,7 @@ class BrowserDeadlineService:
             await self.start()
             assert self._page is not None
             page = self._page
+            await self.pre_action_session_check(page)
             started = time.perf_counter()
             stage = "navigation"
 
@@ -811,6 +851,7 @@ class BrowserDeadlineService:
             await self.start()
             assert self._page is not None
             page = self._page
+            await self.pre_action_session_check(page)
             timeout_ms = int(self.settings.timeout_seconds * 1000)
             await page.goto(f"{self.settings.base_url}/my/courses.php", wait_until="domcontentloaded", timeout=timeout_ms)
             parsed = urlsplit(page.url)
@@ -864,6 +905,7 @@ class BrowserDeadlineService:
             await self.start()
             assert self._page is not None
             page = self._page
+            await self.pre_action_session_check(page)
             try:
                 await page.goto(f"{self.settings.base_url}/course/view.php?id={course_id}", wait_until="domcontentloaded", timeout=int(self.settings.timeout_seconds * 1000))
             except PlaywrightTimeoutError:
@@ -1115,6 +1157,7 @@ class BrowserDeadlineService:
             await self.start()
             assert self._page is not None
             page = self._page
+            await self.pre_action_session_check(page)
             await self._establish_account(page)
             storage = self._scoped_storage()
             temporary = storage.root / ".browser-downloads" / f"{uuid.uuid4().hex}.part"
@@ -1173,7 +1216,10 @@ class BrowserDeadlineService:
                     except OSError:
                         pass
     async def _establish_account(self, page: Page) -> None:
-        if self._storage_is_explicit or self._account_id is not None:
+        if self._storage_is_explicit:
+            return
+        await self.pre_action_session_check(page)
+        if self._account_id is not None:
             return
         try:
             await page.goto(
@@ -1399,6 +1445,7 @@ class BrowserDeadlineService:
             await self.start()
             assert self._page is not None
             page = self._page
+            await self.pre_action_session_check(page)
             try:
                 await page.goto(clean_url, wait_until="domcontentloaded", timeout=int(self.settings.timeout_seconds * 1000))
             except PlaywrightTimeoutError:
@@ -1614,6 +1661,7 @@ class BrowserDeadlineService:
             await self.start()
             assert self._page is not None
             page = self._page
+            await self.pre_action_session_check(page)
             await self._goto_academic_page(page, clean_url)
             await self._require_authenticated_page(page)
             await self._remember_account(page)
@@ -1740,6 +1788,7 @@ class BrowserDeadlineService:
             await self.start()
             assert self._page is not None
             page = self._page
+            await self.pre_action_session_check(page)
             download_meta: dict[str, str] = {}
 
             def _remember_download(download: object) -> None:
@@ -1923,6 +1972,7 @@ class BrowserDeadlineService:
             await self.start()
             assert self._page is not None
             page = self._page
+            await self.pre_action_session_check(page)
             await self._goto_academic_page(page, f"{self.settings.base_url}/message/output/popup/notifications.php")
             await self._require_authenticated_page(page)
             await self._remember_account(page)
@@ -1982,6 +2032,7 @@ class BrowserDeadlineService:
             await self.start()
             assert self._page is not None
             page = self._page
+            await self.pre_action_session_check(page)
             await self._goto_academic_page(page, f"{self.settings.base_url}/message/index.php")
             await self._require_authenticated_page(page)
             await self._remember_account(page)
@@ -2068,6 +2119,7 @@ class BrowserDeadlineService:
             await self.start()
             assert self._page is not None
             page = self._page
+            await self.pre_action_session_check(page)
             await self._goto_academic_page(page, clean_url)
             await self._require_authenticated_page(page)
             await self._remember_account(page)
@@ -2184,6 +2236,7 @@ class BrowserDeadlineService:
                 await self.start()
                 assert self._page is not None
                 page = self._page
+                await self.pre_action_session_check(page)
                 await self._goto_academic_page(page, f"{self.settings.base_url}/grade/report/overview/index.php")
                 await self._require_authenticated_page(page)
                 await self._remember_account(page)
@@ -2222,6 +2275,7 @@ class BrowserDeadlineService:
             await self.start()
             assert self._page is not None
             page = self._page
+            await self.pre_action_session_check(page)
             await self._goto_academic_page(page, f"{self.settings.base_url}/grade/report/user/index.php{query}")
             await self._require_authenticated_page(page)
             await self._remember_account(page)
@@ -2272,6 +2326,7 @@ class BrowserDeadlineService:
             await self.start()
             assert self._page is not None
             page = self._page
+            await self.pre_action_session_check(page)
             await self._goto_academic_page(page, f"{self.settings.base_url}/calendar/view.php?view=month{course_query}")
             await self._require_authenticated_page(page)
             await self._remember_account(page)
@@ -2334,6 +2389,7 @@ class BrowserDeadlineService:
             await self.start()
             assert self._page is not None
             page = self._page
+            await self.pre_action_session_check(page)
             await self._goto_academic_page(page, f"{self.settings.base_url}/course/view.php?id={course_id}")
             await self._require_authenticated_page(page)
             rows = await page.locator('a[href*="/mod/forum/view.php?id="]').evaluate_all(
@@ -2396,6 +2452,7 @@ class BrowserDeadlineService:
             await self.start()
             assert self._page is not None
             page = self._page
+            await self.pre_action_session_check(page)
             await self._goto_academic_page(page, forum_url)
             await self._require_authenticated_page(page)
             await self._remember_account(page)
@@ -2475,6 +2532,7 @@ class BrowserDeadlineService:
                 await self.start()
                 assert self._page is not None
                 page = self._page
+                await self.pre_action_session_check(page)
                 for item in discussions[:10]:
                     try:
                         posts, post_warnings = await self._discussion_posts(page, str(item["url"]), int(self.settings.timeout_seconds * 1000))

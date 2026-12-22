@@ -32,6 +32,10 @@ Use official Moodle web services if UIT enables them for student accounts and po
 
 The public investigation was intentionally narrow and non-invasive. It did not submit credentials, follow the SSO redirect to collect session material, call authenticated endpoints, enumerate course IDs, or inspect personal data. The remaining feasibility question requires the account holder to run the local login utility.
 
+## Optional local reauthentication
+
+The opt-in recovery path stores MSSV and password only in a supported local OS keyring. It does not configure a cloud credential provider or send values to AI, telemetry, or unrelated hosts. Credentials are sent over HTTPS only to the UIT login origin and any SSO origin the user confirmed during enrollment. The feature fails closed when the keyring is unavailable, the origin is unconfirmed, or login requires an unrecognized form, CAPTCHA, or MFA. The first interactive enrollment remains necessary to observe and confirm the account's actual SSO origin. OS-managed keychain synchronization, if enabled by the user, is outside application control. See [authentication setup](AUTHENTICATION.md).
+
 ## Reference material
 
 - Moodle Docs, [Moodle app](https://docs.moodle.org/400/en/Moodle_app): describes official app capabilities and states that it works only on sites configured to allow it.

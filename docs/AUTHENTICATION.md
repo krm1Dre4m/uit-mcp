@@ -12,6 +12,29 @@ uv run --no-sync uit-mcp-login
 
 MCP lưu phiên đăng nhập trên máy. Các lần sử dụng sau chạy trình duyệt ẩn (headless), không cần nhập lại mật khẩu. Nếu phiên hết hạn, chạy lại lệnh đăng nhập. MCP tự đọc phiên mới ở lần gọi công cụ tiếp theo, không cần khởi động lại server.
 
+### Tùy chọn lưu thông tin đăng nhập
+
+Mặc định, MCP **không lưu MSSV hoặc mật khẩu**. Nếu muốn MCP tự đăng nhập lại khi phiên hết hạn, bật rõ ràng trong lúc cài đặt:
+
+```bash
+uv run --no-sync python -m uit_mcp.setup --save-credentials
+```
+
+Hoặc chạy tiện ích đăng nhập với `uv run --no-sync uit-mcp-login --save-credentials`. Sau khi bạn hoàn tất cửa sổ đăng nhập, tiện ích sẽ hỏi MSSV và mật khẩu bằng dấu nhắc không hiển thị ký tự. Mỗi miền HTTPS SSO bên ngoài mà trình duyệt đã đi qua cần được bạn xác nhận riêng. Tùy chọn `--yes` một mình không bật lưu thông tin.
+
+Thông tin chỉ được lưu trong keyring cục bộ của hệ điều hành. MCP không gửi chúng tới AI, telemetry, dịch vụ bí mật đám mây hay máy chủ không liên quan. Khi đăng nhập, trình duyệt gửi thông tin qua HTTPS tới các miền UIT/SSO bạn đã xác nhận. Nếu người dùng bật đồng bộ keychain của hệ điều hành, việc đồng bộ đó nằm ngoài quyền kiểm soát của MCP. Khi keyring không khả dụng hoặc bị khóa, chức năng thất bại an toàn và không ghi dự phòng ra file.
+
+Phục hồi chỉ chạy trước khi một công cụ bắt đầu. MCP chỉ điền vào biểu mẫu tên người dùng/mật khẩu đã nhận diện trên miền HTTPS đã xác nhận; CAPTCHA, MFA, biểu mẫu lạ hoặc kết quả không xác minh được sẽ dừng để bạn đăng nhập thủ công. Không tự chạy lại thao tác nộp bài hoặc quiz nếu phiên hết hạn sau khi thao tác bắt đầu.
+
+Kiểm tra hoặc xóa mục keyring:
+
+```bash
+uv run --no-sync uit-mcp-login --credential-status
+uv run --no-sync uit-mcp-login --disable-saved-credentials
+```
+
+Lệnh trạng thái chỉ hiện bật/tắt, không in MSSV hoặc mật khẩu.
+
 `get_auth_status` kiểm tra kết nối thực tế:
 
 | Trạng thái | Ý nghĩa |

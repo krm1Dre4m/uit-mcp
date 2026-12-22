@@ -421,3 +421,59 @@ def test_login_credential_management_cli_never_prints_credential_values(monkeypa
     assert store.deleted is True
     assert "24520001" not in status_output + delete_output
     assert "hidden-test-password" not in status_output + delete_output
+
+
+@pytest.mark.asyncio
+async def test_pre_action_reauth_persists_refreshed_state_before_allowing_read(tmp_path: Path) -> None:
+    class Context:
+        async def storage_state(self, *, path: str) -> None:
+            Path(path).write_text('{"cookies": []}', encoding="utf-8")
+
+    class Page(_FakePage):
+        def __init__(self):
+            super().__init__(redirect=True)
+            self.url = "https://courses.example.test/login/index.php"
+            self.context = Context()
+
+    class Reauth:
+        calls = 0
+
+        async def reauthenticate(self, page):
+            self.calls += 1
+            page.url = "https://courses.example.test/my/"
+            return True
+
+    auth_path = tmp_path / "auth-state.json"
+    reauth = Reauth()
+    page = Page()
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", auth_state_path=auth_path),
+        page=page,
+        credential_reauth=reauth,
+    )
+
+    await service.pre_action_session_check(page)
+
+    assert reauth.calls == 1
+    assert auth_path.read_text(encoding="utf-8") == '{"cookies": []}'
+    assert service._loaded_auth_signature == service._auth_state_signature()
+    assert service._account_id == "111"
+
+
+@pytest.mark.asyncio
+async def test_pre_action_reauth_failure_blocks_action(tmp_path: Path) -> None:
+    class Reauth:
+        async def reauthenticate(self, _page):
+            return False
+
+    page = _FakePage(redirect=True)
+    page.url = "https://courses.example.test/login/index.php"
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", auth_state_path=tmp_path / "missing.json"),
+        page=page,
+        credential_reauth=Reauth(),
+    )
+
+    with pytest.raises(browser_module.BrowserSessionExpiredError):
+        await service.pre_action_session_check(page)
+    assert not (tmp_path / "missing.json").exists()

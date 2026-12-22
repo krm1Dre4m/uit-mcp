@@ -148,6 +148,7 @@ class BrowserWriteService:
             await self.browser.start()
             page = self.browser._page
             assert page is not None
+            await self.browser.pre_action_session_check(page)
             try:
                 yield page
             except PlaywrightError:

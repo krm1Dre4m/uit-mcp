@@ -168,6 +168,31 @@ class BrowserWriteTests(unittest.IsolatedAsyncioTestCase):
         (self.root / "code.zip").write_bytes(b"synthetic archive")
         self.w = MockWrites(self.root)
 
+    async def test_pre_action_check_runs_once_and_does_not_recover_mid_write(self):
+        from asyncio import Lock
+        from uit_mcp.browser_writes import PlaywrightError as BrowserPlaywrightError
+
+        class Browser:
+            def __init__(self):
+                self.settings = Settings(base_url=BASE, backend_mode="browser", submission_enabled=True)
+                self._lock = Lock()
+                self._page = FakePage()
+                self.checks = 0
+
+            async def start(self):
+                return None
+
+            async def pre_action_session_check(self, _page):
+                self.checks += 1
+
+        browser = Browser()
+        writes = BrowserWriteService(browser)
+        with self.assertRaisesRegex(WriteRejected, "outcome may be unknown"):
+            async with writes.session():
+                self.assertEqual(browser.checks, 1)
+                raise BrowserPlaywrightError("session expired after action began")
+        self.assertEqual(browser.checks, 1)
+
     async def test_prepare_no_writes_and_confirmed_file_roundtrip(self):
         prepared = await self.w.prepare_submission(ASSIGN, ["report.pdf", "code.zip"])
         self.assertEqual(self.w.clicked, [])
