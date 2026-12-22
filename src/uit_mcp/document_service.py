@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import posixpath
+import shutil
+import subprocess
+import tempfile
 import zipfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -122,6 +127,220 @@ class DocumentService:
         except (zipfile.BadZipFile, zipfile.LargeZipFile, KeyError, RuntimeError, OSError, ET.ParseError):
             raise DocumentError("office document text extraction failed") from None
 
+    @staticmethod
+    def _omml_latex(node: ET.Element) -> tuple[str, list[str]]:
+        """Convert supported OMML structures to LaTeX and list anything lossy."""
+        ns = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+        unsupported: list[str] = []
+
+        def text_of(el: ET.Element) -> str:
+            value = "".join(x.text or "" for x in el.iter(ns + "t"))
+            symbols = {
+                "α": r"\alpha{}", "β": r"\beta{}", "γ": r"\gamma{}", "δ": r"\delta{}",
+                "ε": r"\epsilon{}", "θ": r"\theta{}", "λ": r"\lambda{}", "μ": r"\mu{}",
+                "π": r"\pi{}", "σ": r"\sigma{}", "φ": r"\phi{}", "ω": r"\omega{}",
+                "Γ": r"\Gamma{}", "Δ": r"\Delta{}", "Θ": r"\Theta{}", "Λ": r"\Lambda{}",
+                "Π": r"\Pi{}", "Σ": r"\Sigma{}", "Φ": r"\Phi{}", "Ω": r"\Omega{}",
+                "∇": r"\nabla{}", "∞": r"\infty{}", "≤": r"\le{}", "≥": r"\ge{}",
+                "≠": r"\ne{}", "×": r"\times{}", "·": r"\cdot{}",
+            }
+            return "".join(symbols.get(char, char) for char in value)
+
+        def parts(el: ET.Element) -> dict[str, ET.Element]:
+            return {child.tag.rsplit("}", 1)[-1]: child for child in el}
+
+        def prop_value(el: ET.Element | None, prop: str, default: str = "") -> str:
+            if el is None:
+                return default
+            child = next((item for item in el if item.tag == ns + prop), None)
+            if child is None:
+                return default
+            return child.attrib.get(ns + "val", child.attrib.get("val", default))
+
+        def required(mapping: dict[str, ET.Element], key: str) -> ET.Element:
+            return mapping.get(key, ET.Element(ns + key))
+
+        def render(el: ET.Element) -> str:
+            tag = el.tag.rsplit("}", 1)[-1]
+            if tag in {"oMath", "oMathPara", "e", "num", "den", "sup", "sub", "deg", "fName", "lim", "arg", "mr", "mc"}:
+                return "".join(render(child) for child in el if not child.tag.endswith(("Pr", "rPr", "ctrlPr")))
+            if tag == "r":
+                return text_of(el)
+            if tag == "tab":
+                return " & "
+            if tag == "f":
+                child_parts = parts(el)
+                return r"\frac{" + render(required(child_parts, "num")) + "}{" + render(required(child_parts, "den")) + "}"
+            if tag == "sSup":
+                child_parts = parts(el)
+                return "{" + render(required(child_parts, "e")) + "}^{" + render(required(child_parts, "sup")) + "}"
+            if tag == "sSub":
+                child_parts = parts(el)
+                return "{" + render(required(child_parts, "e")) + "}_{" + render(required(child_parts, "sub")) + "}"
+            if tag == "sSubSup":
+                child_parts = parts(el)
+                return "{" + render(required(child_parts, "e")) + "}_{" + render(required(child_parts, "sub")) + "}^{" + render(required(child_parts, "sup")) + "}"
+            if tag == "sPre":
+                child_parts = parts(el)
+                sub = render(required(child_parts, "sub"))
+                sup = render(required(child_parts, "sup"))
+                return "{}" + ("_{" + sub + "}" if sub else "") + ("^{" + sup + "}" if sup else "") + "{" + render(required(child_parts, "e")) + "}"
+            if tag == "rad":
+                child_parts = parts(el)
+                degree = render(required(child_parts, "deg"))
+                return r"\sqrt[" + degree + "]{" + render(required(child_parts, "e")) + "}" if degree else r"\sqrt{" + render(required(child_parts, "e")) + "}"
+            if tag == "nary":
+                props = next((c for c in el if c.tag == ns + "naryPr"), None)
+                ch = next((c for c in props if c.tag == ns + "chr"), None) if props is not None else None
+                symbol = (ch.attrib.get(ns + "val", "") if ch is not None else "")
+                command = {"∫": r"\int", "∑": r"\sum", "∏": r"\prod"}.get(symbol)
+                child_parts = {c.tag.rsplit("}", 1)[-1]: c for c in el if c.tag != ns + "naryPr"}
+                if not command:
+                    unsupported.append("nary:" + (symbol or "unknown"))
+                    command = r"\operatorname{nary}"
+                low, high = render(required(child_parts, "sub")), render(required(child_parts, "sup"))
+                return command + ("_{" + low + "}" if low else "") + ("^{" + high + "}" if high else "") + " " + render(required(child_parts, "e"))
+            if tag == "d":
+                properties = next((c for c in el if c.tag == ns + "dPr"), None)
+                begin = prop_value(properties, "begChr", "(")
+                end = prop_value(properties, "endChr", ")")
+                expression = next((c for c in el if c.tag == ns + "e"), None)
+                if expression is None:
+                    return ""
+                array = next((c for c in expression if c.tag == ns + "eqArr"), None)
+                if begin == "{" and array is not None:
+                    return r"\begin{cases}" + render(array) + r"\end{cases}"
+                delimiters = {"(": r"(", ")": r")", "[": r"[", "]": r"]", "{": r"\{", "}": r"\}", "|": "|", "‖": r"\|"}
+                left = delimiters.get(begin, "") if begin else ""
+                right = delimiters.get(end, "") if end else ""
+                return r"\left" + left + render(expression) + r"\right" + right
+            if tag == "m":
+                rows = []
+                for row in (c for c in el if c.tag == ns + "mr"):
+                    rows.append(" & ".join(render(c) for c in row if c.tag == ns + "e"))
+                return r"\begin{matrix}" + r" \\ ".join(rows) + r"\end{matrix}"
+            if tag == "eqArr":
+                rows = [render(row) for row in el if row.tag == ns + "e"]
+                return r" \\ ".join(rows)
+            if tag == "func":
+                child_parts = parts(el)
+                return render(required(child_parts, "fName")) + r"\left(" + render(required(child_parts, "e")) + r"\right)"
+            if tag in {"limLow", "limUpp"}:
+                child_parts = parts(el)
+                return render(required(child_parts, "e")) + ("_{" if tag == "limLow" else "^{") + render(required(child_parts, "lim")) + "}"
+            if tag == "bar":
+                child_parts = parts(el)
+                position = prop_value(child_parts.get("barPr"), "pos", "top")
+                command = {"bot": r"\underline", "top": r"\overline"}.get(position)
+                if command is None:
+                    unsupported.append("bar:" + position)
+                    return text_of(el)
+                return command + "{" + render(required(child_parts, "e")) + "}"
+            if tag == "acc":
+                child_parts = parts(el)
+                character = prop_value(child_parts.get("accPr"), "chr", "ˆ")
+                command = {"ˆ": r"\hat", "^": r"\hat", "˜": r"\tilde", "~": r"\tilde", "→": r"\vec", "˙": r"\dot", "¨": r"\ddot", "¯": r"\bar", "ˇ": r"\check", "˘": r"\breve", "⃗": r"\vec"}.get(character)
+                if command is None:
+                    unsupported.append("acc:" + character)
+                    return text_of(el)
+                return command + "{" + render(required(child_parts, "e")) + "}"
+            if tag == "groupChr":
+                child_parts = parts(el)
+                properties = child_parts.get("groupChrPr")
+                character, position = prop_value(properties, "chr", "⏞"), prop_value(properties, "pos", "top")
+                command = {("⏞", "top"): r"\overbrace", ("⏟", "bot"): r"\underbrace"}.get((character, position))
+                if command is None:
+                    unsupported.append("groupChr:" + character + ":" + position)
+                    return text_of(el)
+                return command + "{" + render(required(child_parts, "e")) + "}"
+            if tag == "box":
+                child_parts = parts(el)
+                return r"\boxed{" + render(required(child_parts, "e")) + "}"
+            if tag == "borderBox":
+                unsupported.append("borderBox")
+                return render(required(parts(el), "e"))
+            if tag == "phant":
+                child_parts = parts(el)
+                return r"\phantom{" + render(required(child_parts, "e")) + "}"
+            if tag.endswith("Pr") or tag in {"ctrlPr", "rPr"}:
+                return ""
+            unsupported.append(tag)
+            return text_of(el) or ""
+        return render(node), unsupported
+
+    def _pptx_equations(self, path: Path, *, source_path: str) -> list[dict[str, object]]:
+        math_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+        equations: list[dict[str, object]] = []
+        try:
+            with zipfile.ZipFile(path) as archive:
+                presentation = ET.fromstring(archive.read("ppt/presentation.xml"))
+                relationships = ET.fromstring(archive.read("ppt/_rels/presentation.xml.rels"))
+                relationship_ns = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+                relation_targets = {
+                    relationship.attrib["Id"]: relationship.attrib["Target"]
+                    for relationship in relationships
+                    if relationship.attrib.get("Type", "").endswith("/slide")
+                }
+                presentation_ns = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+                office_rel_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+                slide_list = presentation.find(presentation_ns + "sldIdLst")
+                if slide_list is None:
+                    raise DocumentError("PPTX presentation has no slide order")
+                slides: list[str] = []
+                for slide_id in slide_list:
+                    rel_id = slide_id.attrib.get(office_rel_ns + "id", "")
+                    target = relation_targets.get(rel_id)
+                    if not target:
+                        raise DocumentError("PPTX slide order contains an unresolved relationship")
+                    name = posixpath.normpath(posixpath.join("ppt", target.lstrip("/"))) if not target.startswith("/") else target.lstrip("/")
+                    if not name.startswith("ppt/slides/") or name not in archive.namelist():
+                        raise DocumentError("PPTX slide relationship points outside slide content")
+                    slides.append(name)
+                for slide_no, name in enumerate(slides, 1):
+                    raw = archive.read(name)
+                    if b"<!doctype" in raw[:4096].lower() or b"<!entity" in raw[:4096].lower(): raise DocumentError("PPTX contains unsupported XML declarations")
+                    root = ET.fromstring(raw)
+                    nodes = list(root.iter(math_ns + "oMath"))
+                    for index, node in enumerate(nodes, 1):
+                        latex, unsupported = self._omml_latex(node)
+                        equations.append({"source_path": source_path, "slide_part": name, "slide": slide_no, "index": index,
+                                          "omml": ET.tostring(node, encoding="unicode"), "latex": latex,
+                                          "unsupported": list(dict.fromkeys(unsupported)), "supported": not unsupported})
+        except DocumentError: raise
+        except (OSError, zipfile.BadZipFile, ET.ParseError, KeyError, ValueError): raise DocumentError("PPTX equation extraction failed") from None
+        return equations
+
+    def convert_stored(self, relative_path: str) -> dict[str, object]:
+        path = self._stored_path(relative_path)
+        if path.suffix.casefold() != ".pptx": raise DocumentError("conversion supports PPTX files only")
+        destination = path.with_suffix(".pdf")
+        if destination.exists(): raise DocumentError("conversion destination already exists")
+        binary = shutil.which("libreoffice") or shutil.which("soffice")
+        if not binary: raise DocumentError("PPTX conversion requires local LibreOffice")
+        try:
+            with tempfile.TemporaryDirectory(prefix="uit-pptx-pdf-", dir=path.parent) as temporary:
+                result = subprocess.run([binary, "--headless", "--convert-to", "pdf", "--outdir", temporary, str(path)], capture_output=True, text=True, timeout=120, check=False)
+                generated = Path(temporary) / (path.stem + ".pdf")
+                if result.returncode != 0 or not generated.is_file() or generated.stat().st_size == 0:
+                    raise DocumentError("LibreOffice conversion failed")
+                try:
+                    os.link(generated, destination)
+                except FileExistsError:
+                    raise DocumentError("conversion destination already exists") from None
+                generated.unlink()
+        except DocumentError: raise
+        except (OSError, subprocess.TimeoutExpired): raise DocumentError("LibreOffice conversion failed") from None
+        return {"source": relative_path, "pdf": destination.relative_to(self.storage.root.resolve()).as_posix(), "size": destination.stat().st_size}
+
+    def _stored_path(self, relative_path: str) -> Path:
+        if (not isinstance(relative_path, str) or not relative_path or relative_path.startswith(("/", "\\")) or "\\" in relative_path or ":" in relative_path or any(p in {"", ".", ".."} for p in relative_path.split("/"))):
+            raise DocumentError("stored resource path is invalid")
+        root = self.storage.root.resolve(); path = (root / relative_path).resolve()
+        try: path.relative_to(root)
+        except ValueError: raise DocumentError("stored resource path escaped storage root") from None
+        if not path.is_file(): raise DocumentError("stored resource was not found")
+        return path
+
     def _bounded_pdf_text(self, path: Path, limit: int) -> tuple[str, bool]:
         try:
             from pypdf import PdfReader
@@ -155,12 +374,7 @@ class DocumentService:
             or any(part in {"", ".", ".."} for part in relative_path.split("/"))
         ):
             raise DocumentError("stored resource path is invalid")
-        root = self.storage.root.resolve()
-        path = (root / relative_path).resolve()
-        try:
-            path.relative_to(root)
-        except ValueError:
-            raise DocumentError("stored resource path escaped storage root") from None
+        path = self._stored_path(relative_path)
         if not path.is_file():
             raise DocumentError("stored resource was not found")
         if path.stat().st_size > 50 * 1024 * 1024:
@@ -181,7 +395,9 @@ class DocumentService:
             raise
         except OSError:
             raise DocumentError("stored resource could not be read") from None
-        return {"path": relative_path, "mime_type": suffix, "text": text, "truncated": truncated}
+        result: dict[str, object] = {"path": relative_path, "mime_type": suffix, "text": text, "truncated": truncated}
+        if suffix == ".pptx": result["equations"] = self._pptx_equations(path, source_path=relative_path)
+        return result
 
     async def download_resource(
         self,

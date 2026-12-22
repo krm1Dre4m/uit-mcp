@@ -251,14 +251,19 @@ async def test_mcp_get_auth_status_exposes_connection_state_and_keeps_registry(t
     async with create_connected_server_and_client_session(server) as session:
         await session.initialize()
         tools = (await session.list_tools()).tools
-        assert len(tools) == 36
+        assert len(tools) == 40
         result = await session.call_tool("get_auth_status", {})
+        server_status = await session.call_tool("get_server_status", {})
     assert result.isError is False, result.content
     payload = result.structuredContent["result"] if "result" in result.structuredContent else result.structuredContent
     assert payload["backend"] == "browser"
     assert payload["state"] == "disconnected"
     assert payload["authenticated"] is False
     assert payload["reauthenticate_with"] == "uit-mcp-login"
+    assert server_status.isError is False
+    assert server_status.structuredContent["source_file"].endswith("/src/uit_mcp/mcp_server.py")
+    assert len(server_status.structuredContent["git_commit"]) == 40
+    assert len(server_status.structuredContent["source_fingerprint"]) == 64
 
 
 class _SyncPage:
@@ -333,10 +338,36 @@ def test_save_interactive_auth_state_writes_atomically_and_leaves_no_temp(tmp_pa
     storage: list[str] = []
     page = _SyncPage()
     _install_sync_login(monkeypatch, page, storage)
+    import os
+    published_modes = []
+    real_replace = os.replace
+
+    def check_private_before_publish(source, destination):
+        published_modes.append(Path(source).stat().st_mode & 0o777)
+        real_replace(source, destination)
+
+    monkeypatch.setattr(auth_module.os, "replace", check_private_before_publish)
     saved = auth_module.save_interactive_auth_state(Settings(auth_state_path=path))
     assert saved == path
     assert path.read_text(encoding="utf-8") == "{}"
+    assert published_modes == [0o600]
     assert len(storage) == 1 and storage[0] != str(path)
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_save_interactive_auth_state_fails_closed_if_private_mode_cannot_be_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "state.json"
+    path.write_text("old", encoding="utf-8")
+    page = _SyncPage()
+    _install_sync_login(monkeypatch, page, [])
+
+    def deny_chmod(*_args, **_kwargs):
+        raise OSError("permission update denied")
+
+    monkeypatch.setattr(auth_module.os, "chmod", deny_chmod)
+    with pytest.raises(OSError):
+        auth_module.save_interactive_auth_state(Settings(auth_state_path=path))
+    assert path.read_text(encoding="utf-8") == "old"
     assert list(tmp_path.glob("*.tmp")) == []
 
 
@@ -350,3 +381,130 @@ def test_save_interactive_auth_state_preserves_existing_file_on_failure(tmp_path
         auth_module.save_interactive_auth_state(Settings(auth_state_path=path))
     assert path.read_text(encoding="utf-8") == "old"
     assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_credential_enrollment_stores_only_confirmed_https_origins(capsys: pytest.CaptureFixture[str]) -> None:
+    class Store:
+        saved = None
+
+        def save(self, credentials):
+            self.saved = credentials
+
+    secret_prompts = []
+    confirmed = []
+    store = Store()
+
+    auth_module.save_credentials_interactively(
+        "https://courses.uit.edu.vn",
+        ["https://courses.uit.edu.vn", "https://sso.uit.edu.vn", "https://other.example.test"],
+        store,
+        secret_prompt=lambda prompt: secret_prompts.append(prompt) or ("24520001" if prompt == "MSSV: " else "hidden-test-password"),
+        confirm_origin=lambda origin: confirmed.append(origin) or origin == "https://sso.uit.edu.vn",
+    )
+
+    assert store.saved.mssv == "24520001"
+    assert store.saved.password == "hidden-test-password"
+    assert store.saved.confirmed_origins == ("https://courses.uit.edu.vn", "https://sso.uit.edu.vn")
+    assert secret_prompts == ["MSSV: ", "Password: "]
+    assert set(confirmed) == {"https://sso.uit.edu.vn", "https://other.example.test"}
+    assert capsys.readouterr().out == ""
+
+
+def test_credential_enrollment_origin_capture_ignores_iframe_and_http() -> None:
+    class Frame:
+        def __init__(self, url):
+            self.url = url
+
+    main = Frame("https://courses.uit.edu.vn/login/index.php")
+    iframe = Frame("https://embedded.example.test/login")
+    page = SimpleNamespace(main_frame=main)
+    origins = set()
+
+    auth_module._record_main_frame_origin(page, main, origins)
+    auth_module._record_main_frame_origin(page, iframe, origins)
+    main.url = "http://insecure.example.test/login"
+    auth_module._record_main_frame_origin(page, main, origins)
+
+    assert origins == {"https://courses.uit.edu.vn"}
+
+
+def test_login_credential_management_cli_never_prints_credential_values(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    class Store:
+        deleted = False
+
+        def enabled(self):
+            return True
+
+        def delete(self):
+            self.deleted = True
+            return True
+
+    store = Store()
+    monkeypatch.setattr(auth_module, "KeyringCredentialStore", lambda: store)
+
+    auth_module.main(["--credential-status"])
+    status_output = capsys.readouterr().out
+    auth_module.main(["--disable-saved-credentials"])
+    delete_output = capsys.readouterr().out
+
+    assert status_output.strip() == "Saved credential reauthentication: enabled"
+    assert delete_output.strip() == "Saved credential reauthentication disabled"
+    assert store.deleted is True
+    assert "24520001" not in status_output + delete_output
+    assert "hidden-test-password" not in status_output + delete_output
+
+
+@pytest.mark.asyncio
+async def test_pre_action_reauth_persists_refreshed_state_before_allowing_read(tmp_path: Path) -> None:
+    class Context:
+        async def storage_state(self, *, path: str) -> None:
+            Path(path).write_text('{"cookies": []}', encoding="utf-8")
+
+    class Page(_FakePage):
+        def __init__(self):
+            super().__init__(redirect=True)
+            self.url = "https://courses.example.test/login/index.php"
+            self.context = Context()
+
+    class Reauth:
+        calls = 0
+
+        async def reauthenticate(self, page):
+            self.calls += 1
+            page.url = "https://courses.example.test/my/"
+            return True
+
+    auth_path = tmp_path / "auth-state.json"
+    reauth = Reauth()
+    page = Page()
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", auth_state_path=auth_path),
+        page=page,
+        credential_reauth=reauth,
+    )
+
+    await service.pre_action_session_check(page)
+
+    assert reauth.calls == 1
+    assert auth_path.read_text(encoding="utf-8") == '{"cookies": []}'
+    assert service._loaded_auth_signature == service._auth_state_signature()
+    assert service._account_id == "111"
+
+
+@pytest.mark.asyncio
+async def test_pre_action_reauth_failure_blocks_action(tmp_path: Path) -> None:
+    class Reauth:
+        async def reauthenticate(self, _page):
+            return False
+
+    page = _FakePage(redirect=True)
+    page.url = "https://courses.example.test/login/index.php"
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", auth_state_path=tmp_path / "missing.json"),
+        page=page,
+        credential_reauth=Reauth(),
+    )
+
+    with pytest.raises(browser_module.BrowserSessionExpiredError):
+        await service.pre_action_session_check(page)
+    assert not (tmp_path / "missing.json").exists()

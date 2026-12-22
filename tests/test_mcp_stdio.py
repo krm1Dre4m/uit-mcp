@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import tempfile
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -31,9 +32,11 @@ async def test_real_mcp_stdio_subprocess_protocol_and_synthetic_tools() -> None:
             assert set(by_name) == {
                 "list_enrolled_courses", "get_course_contents", "get_assignments", "get_deadlines",
                 "get_announcements", "get_grades", "download_course_documents",
+                "convert_resource",
             }
             assert by_name["get_assignments"].inputSchema["properties"]["course_id"]["type"] == "integer"
-            assert all(tool.annotations.readOnlyHint for tool in tools)
+            assert all(tool.annotations.readOnlyHint for tool in tools if tool.name != "convert_resource")
+            assert by_name["convert_resource"].annotations.readOnlyHint is False
             assert all(tool.inputSchema.get("type") == "object" for tool in tools)
             listed = await session.call_tool("list_enrolled_courses", {})
             assert listed.isError is False
@@ -68,8 +71,11 @@ async def test_server_entrypoint_reports_missing_auth_without_stdout_protocol_no
 @pytest.mark.asyncio
 async def test_documented_server_entrypoint_handshake_and_tool_discovery() -> None:
     diagnostics = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv is not available on PATH")
     params = StdioServerParameters(
-        command=str(Path(os.environ["LOCALAPPDATA"]) / "Microsoft" / "WinGet" / "Links" / "uv.exe"),
+        command=uv,
         args=["run", "--no-sync", "uit-mcp-server"],
         cwd=ROOT,
         env={**os.environ, "UIT_MCP_BACKEND": "rest", "UIT_MOODLE_WS_TOKEN": "synthetic-not-used"},

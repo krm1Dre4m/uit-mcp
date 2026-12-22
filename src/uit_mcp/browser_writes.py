@@ -5,16 +5,19 @@ before passing confirmed=True. The boolean is not independent proof of consent.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
 import secrets
 import time
+import unicodedata
+from collections import Counter
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from playwright.async_api import Error as PlaywrightError
 
@@ -65,6 +68,15 @@ def canonical(base: str, url: str, path: str, key: str = "id") -> str:
     return urlunsplit((p.scheme, p.netloc, p.path, f"{key}={int(ids[0])}", ""))
 
 
+def normalize_filename(value: str) -> str:
+    """Normalize filename text the same way across Moodle DOM and local paths."""
+    return unicodedata.normalize("NFC", str(value)).strip()
+
+
+def normalized_filenames(values: list[str]) -> list[str]:
+    return sorted(normalize_filename(value) for value in values)
+
+
 def read_uploads(root: Path | None, paths: list[str]) -> tuple[list[Upload], list[dict[str, Any]]]:
     """Read only explicitly staged files, with a hard aggregate byte bound."""
     if root is None:
@@ -72,9 +84,14 @@ def read_uploads(root: Path | None, paths: list[str]) -> tuple[list[Upload], lis
     if not 1 <= len(paths) <= MAX_FILES:
         raise WriteRejected("Choose between 1 and 10 files")
     try:
-        root = root.resolve(strict=True)
+        try:
+            root = root.resolve(strict=True)
+        except FileNotFoundError:
+            raise WriteRejected("Submission staging directory does not exist; create or configure it before preparing an upload") from None
+        except PermissionError:
+            raise WriteRejected("Submission staging directory is not readable by the MCP server") from None
         if not root.is_dir():
-            raise OSError()
+            raise WriteRejected("Submission staging path is not a directory")
         files: list[Upload] = []
         payloads: list[dict[str, Any]] = []
         total = 0
@@ -104,9 +121,13 @@ def read_uploads(root: Path | None, paths: list[str]) -> tuple[list[Upload], lis
             if len(data) != size or total + len(data) > MAX_BYTES:
                 raise WriteRejected("File changed or exceeded the upload limit")
             total += len(data)
-            names.add(path.name.casefold())
-            files.append(Upload(path.name, len(data), hashlib.sha256(data).hexdigest(), relative))
-            payloads.append({"name": path.name, "mimeType": "application/octet-stream", "buffer": data})
+            normalized_name = normalize_filename(path.name)
+            normalized_key = normalized_name.casefold()
+            if normalized_key in names:
+                raise WriteRejected("Upload files contain a duplicate basename after Unicode normalization")
+            names.add(normalized_key)
+            files.append(Upload(normalized_name, len(data), hashlib.sha256(data).hexdigest(), relative))
+            payloads.append({"name": normalized_name, "mimeType": "application/octet-stream", "buffer": data})
         return files, payloads
     except OSError:
         raise WriteRejected("A staged upload file could not be read") from None
@@ -127,6 +148,14 @@ class BrowserWriteService:
     def __init__(self, browser: BrowserDeadlineService):
         self.browser = browser
         self.settings = browser.settings
+        root = self.settings.submission_root
+        if self.settings.submission_enabled and root is not None:
+            try:
+                root.mkdir(parents=True, exist_ok=True, mode=0o700)
+                if root.is_symlink() or not root.is_dir():
+                    raise OSError("submission staging path is not a safe directory")
+            except OSError:
+                raise WriteRejected("Could not initialize the configured submission staging directory") from None
         self.plans: dict[str, Plan] = {}
         self.attempts: dict[tuple[str, str], str] = {}
 
@@ -148,6 +177,7 @@ class BrowserWriteService:
             await self.browser.start()
             page = self.browser._page
             assert page is not None
+            await self.browser.pre_action_session_check(page)
             try:
                 yield page
             except PlaywrightError:
@@ -230,14 +260,44 @@ class BrowserWriteService:
                 dates: clean(document.querySelector('.activity-dates')?.innerText),
                 status: clean(row('submission status')?.children[1]?.innerText),
                 modified: clean(row('last modified')?.children[1]?.innerText),
-                files: files ? [...files.querySelectorAll('a[href*="/pluginfile.php/"]')].map(a => clean(a.innerText)).filter(Boolean) : [],
+                attachments: files ? [...files.querySelectorAll('a[href*="/pluginfile.php/"]')].map(a => ({
+                    name: clean(a.innerText), href: a.getAttribute('href') || ''
+                })).filter(a => a.name) : [],
                 requirements: clean(document.querySelector('#intro, .activity-description')?.innerText).slice(0, 12000)
             };
         }""")
         if not state.get("title") or not state.get("status"):
             raise WriteRejected("Assignment identity or submission status is not visible")
+        state["attachments"] = [
+            {"name": normalize_filename(item["name"]), "identity": self._attachment_identity(item.get("href", ""))}
+            for item in state.pop("attachments", [])
+        ]
+        state["files"] = [item["name"] for item in state["attachments"]]
+        state["attachment_fingerprints"] = sorted(
+            f"{item['name']}:{item['identity']}" for item in state["attachments"]
+        )
         state["status_code"] = submission_status(state["status"])
         return account, state
+
+    def _attachment_identity(self, href: str) -> str:
+        """Fingerprint only same-origin attachment paths; never retain raw URLs in plans."""
+        target = urlsplit(urljoin(self.settings.base_url + "/", href))
+        origin = urlsplit(self.settings.base_url)
+        if target.scheme != "https" or target.netloc != origin.netloc or not target.path.startswith("/pluginfile.php/"):
+            return ""
+        return hashlib.sha256(target.path.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _public_assignment_state(state: dict[str, Any]) -> dict[str, Any]:
+        return {key: value for key, value in state.items() if key != "attachment_fingerprints"}
+
+    async def loaded_file_manager(self, page):
+        """Wait for Moodle's own filemanager initialization before reading its draft list."""
+        manager = page.locator(".filemanager.fm-loaded:visible")
+        await manager.first.wait_for(state="visible", timeout=self.timeout)
+        if await manager.count() != 1:
+            raise WriteRejected("Expected one initialized Moodle submission file manager")
+        return manager
 
     async def prepare_submission(self, assignment_url: str, files: list[str],
                                  mode: Literal["add", "replace", "finalize"] = "add"):
@@ -253,19 +313,30 @@ class BrowserWriteService:
                     raise WriteRejected("Expected a draft with visible submitted files")
                 await self.unique(self.action(page, "Submit assignment"))
                 staged = []
+                draft_diagnostics = None
             else:
                 if state["status_code"] == "submitted" and mode != "replace":
                     raise WriteRejected("Existing submitted files require explicit replacement; Moodle must allow editing")
                 if mode == "add" and state["files"]:
                     raise WriteRejected("Existing files found; use explicit replacement or Moodle manually")
-                await self.unique(self.action(page, "Edit submission" if state["status_code"] in {"draft", "submitted"} else "Add submission"))
+                await self.click(page, self.action(page, "Edit submission" if state["status_code"] in {"draft", "submitted"} else "Add submission"))
+                manager = await self.loaded_file_manager(page)
+                draft_diagnostics = await self.manager_diagnostics(manager)
+                draft_files = [item["name"] for item in draft_diagnostics["attachments"]]
+                if mode == "add" and draft_files:
+                    raise WriteRejected("Existing editable draft files found; use explicit replacement")
                 staged, _ = self.staged_files(files)
             token = self.remember("assignment", target, account, state,
-                                  {"mode": mode, "files": files, "staged": staged})
-            return {"approval_id": token, "expires_in_seconds": PLAN_TTL,
-                    "assignment_url": target, "assignment": state,
+                                  {"mode": mode, "files": files, "staged": staged,
+                                   "draft_diagnostics": draft_diagnostics,
+                                   "draft_files": draft_diagnostics["normalized_filenames"] if draft_diagnostics else []})
+            result = {"approval_id": token, "expires_in_seconds": PLAN_TTL,
+                    "assignment_url": target, "assignment": self._public_assignment_state(state),
                     "mode": mode, "files": [vars(f) for f in staged],
                     "warning": "Save changes may submit directly for grading. Replacement removes the current editable files. Do not confirm until the user approves."}
+            if draft_diagnostics is not None:
+                result["draft_diagnostics"] = draft_diagnostics
+            return result
 
     @staticmethod
     def action(page, name):
@@ -274,7 +345,92 @@ class BrowserWriteService:
 
     async def manager_names(self, manager):
         return await manager.locator(".fp-filename").evaluate_all(
-            "els => els.filter(e => e.getClientRects().length).map(e => e.innerText.trim())")
+            "els => els.filter(e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden').map(e => e.innerText.trim())")
+
+    async def _stable_manager_names(self, manager) -> list[str]:
+        """Wait until Moodle's asynchronously populated visible file list settles."""
+        deadline = time.monotonic() + min(5.0, self.settings.timeout_seconds)
+        previous: list[str] | None = None
+        stable_since: float | None = None
+        while time.monotonic() < deadline:
+            names = await self.manager_names(manager)
+            now = time.monotonic()
+            if names == previous:
+                if stable_since is not None and now - stable_since >= 0.4:
+                    return names
+            else:
+                previous = names
+                stable_since = now
+            await asyncio.sleep(0.1)
+        raise WriteRejected("Moodle's editable file list did not stabilize; no changes were made")
+
+    async def manager_diagnostics(self, manager) -> dict[str, Any]:
+        """Read visible Moodle file-manager identity and file metadata without changing it."""
+        raw = await manager.evaluate(r"""root => {
+            const visible = el => !!el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
+            const files = [...root.querySelectorAll('.fp-content .fp-file')].filter(visible).map(file => {
+                const nameNode = file.querySelector('.fp-filename');
+                const info = file.querySelector('.fp-fileinfo');
+                const idNode = file.matches('[data-id], [data-fileid]') ? file : file.querySelector('[data-id], [data-fileid]');
+                const sizeText = (info?.innerText || '').replace(/\\s+/g, ' ').trim();
+                const rawSize = file.getAttribute('data-filesize') || file.getAttribute('data-size') ||
+                    info?.getAttribute('data-filesize') || info?.getAttribute('data-size');
+                const parsedSize = rawSize !== null && rawSize !== undefined && /^\\d+$/.test(rawSize)
+                    ? Number(rawSize) : null;
+                return {
+                    name: (nameNode?.innerText || file.getAttribute('data-filename') || '').replace(/\\s+/g, ' ').trim(),
+                    identifier: idNode?.getAttribute('data-fileid') || idNode?.getAttribute('data-id') || null,
+                    size_bytes: parsedSize,
+                    size_display: sizeText || null
+                };
+            }).filter(file => file.name);
+            const rawMaxFiles = root.getAttribute('data-maxfiles') || root.getAttribute('data-max-files');
+            const maxFiles = rawMaxFiles !== null && /^-?\d+$/.test(rawMaxFiles) ? Number(rawMaxFiles) : null;
+            return {
+                draft_id: root.getAttribute('data-draftid') || root.getAttribute('data-draft-id') || null,
+                manager_id: root.getAttribute('data-clientid') || root.id || null,
+                max_files: maxFiles,
+                attachments: files
+            };
+        }""")
+        attachments = []
+        for item in raw.get("attachments", []):
+            name = normalize_filename(str(item.get("name", "")))
+            size = item.get("size_bytes")
+            attachments.append({
+                "name": name,
+                "normalized_name": name,
+                "identifier": str(item["identifier"]) if item.get("identifier") is not None else None,
+                "size_bytes": int(size) if isinstance(size, (int, float)) and size >= 0 else None,
+                "size_display": item.get("size_display"),
+            })
+        if hasattr(manager, "locator"):
+            # The live file-manager list is the concurrency guard's source of
+            # truth. Some Moodle themes render a visible .fp-filename without
+            # the usual .fp-content .fp-file wrapper, so metadata extraction
+            # alone can incorrectly report an empty draft.
+            metadata_by_name: dict[str, list[dict[str, Any]]] = {}
+            for item in attachments:
+                metadata_by_name.setdefault(item["normalized_name"], []).append(item)
+            visible_attachments = []
+            for visible_name in await self._stable_manager_names(manager):
+                name = normalize_filename(visible_name)
+                matches = metadata_by_name.get(name, [])
+                visible_attachments.append(matches.pop(0) if matches else {
+                    "name": name,
+                    "normalized_name": name,
+                    "identifier": None,
+                    "size_bytes": None,
+                    "size_display": None,
+                })
+            attachments = visible_attachments
+        return {
+            "draft_id": str(raw["draft_id"]) if raw.get("draft_id") is not None else None,
+            "manager_id": str(raw["manager_id"]) if raw.get("manager_id") is not None else None,
+            "max_files": int(raw["max_files"]) if isinstance(raw.get("max_files"), (int, float)) else None,
+            "attachments": attachments,
+            "normalized_filenames": normalized_filenames([item["name"] for item in attachments]),
+        }
 
     async def upload_one(self, page, manager, payload):
         await self.click(page, manager.locator(".fp-btn-add:visible a:visible, a.fp-btn-add:visible, button.fp-btn-add:visible, .fp-add:visible a:visible, a.fp-add:visible"))
@@ -290,71 +446,520 @@ class BrowserWriteService:
             state="visible", timeout=self.timeout)
 
     async def remove_one(self, page, manager, name):
-        await self.click(page, manager.locator(".fp-filename").filter(has_text=re.compile(r"^" + re.escape(name) + r"$")))
-        dialog = page.locator(".fp-select:visible")
-        await self.click(page, dialog.locator(".fp-file-delete:visible").or_(dialog.get_by_role("button", name="Delete", exact=True)))
-        confirm = page.locator(".fp-dlg:visible, .modal:visible").get_by_role("button", name="OK", exact=True)
-        await self.click(page, confirm)
-        await manager.locator(".fp-filename").filter(has_text=re.compile(r"^" + re.escape(name) + r"$")).wait_for(state="hidden", timeout=self.timeout)
+        active_step = "locating visible filename"
+        confirmation_attempted = False
+        filename = manager.locator(".fp-filename:visible").filter(
+            has_text=re.compile(r"^" + re.escape(normalize_filename(name)) + r"$"))
+        try:
+            count = await filename.count()
+            if count != 1:
+                raise WriteRejected(f"Removal step {active_step} expected one match; count={count}")
+            active_step = "selecting filename"
+            await self.click(page, filename)
 
-    async def submit_assignment(self, approval_id: str, confirmed: bool):
+            active_step = "locating selected file container"
+            selected = page.locator(".fp-select:visible")
+            selected_count = await selected.count()
+            if selected_count != 1:
+                raise WriteRejected(f"Removal step {active_step} expected one visible container; count={selected_count}")
+
+            active_step = "locating visible delete control"
+            delete_selector = ".fp-select:visible .fp-file-delete:visible"
+            delete_control = page.locator(delete_selector)
+            delete_count = await delete_control.count()
+            if delete_count != 1:
+                raise WriteRejected(f"Removal step {active_step} expected one control; count={delete_count}")
+            if not await delete_control.is_enabled():
+                raise WriteRejected(f"Removal step {active_step} found a disabled delete control")
+            active_step = "clicking delete control"
+            native_confirmation_seen = False
+
+            async def accept_native_confirmation(dialog):
+                nonlocal native_confirmation_seen
+                if dialog.type == "confirm":
+                    native_confirmation_seen = True
+                    await dialog.accept()
+
+            page.on("dialog", accept_native_confirmation)
+            try:
+                await self.click(page, delete_control)
+            finally:
+                page.remove_listener("dialog", accept_native_confirmation)
+
+            if native_confirmation_seen:
+                active_step = "waiting for attachment to disappear"
+                try:
+                    await filename.first.wait_for(state="hidden", timeout=self.timeout)
+                except PlaywrightError:
+                    visible_after_timeout = await self.manager_names(manager)
+                    if normalize_filename(name) in normalized_filenames(visible_after_timeout):
+                        raise WriteRejected(
+                            f"Removal step {active_step}: native Moodle confirmation accepted but filename remains visible"
+                        ) from None
+                active_step = "verifying refreshed attachment filenames"
+                visible_names = await self.manager_names(manager)
+                if normalize_filename(name) in normalized_filenames(visible_names):
+                    raise WriteRejected(f"Removal step {active_step}: filename remains visible after native confirmation")
+                return visible_names
+
+            active_step = "waiting for visible confirmation dialog"
+            confirm_dialog = page.locator(".fp-dlg:visible")
+            await confirm_dialog.first.wait_for(state="visible", timeout=self.timeout)
+            dialog_count = await confirm_dialog.count()
+            if dialog_count != 1:
+                raise WriteRejected(f"Removal step {active_step} expected one dialog; count={dialog_count}")
+
+            active_step = "locating Moodle confirmation control"
+            confirm_selector = ".fp-dlg:visible .fp-dlg-butconfirm:visible"
+            confirm = page.locator(confirm_selector)
+            confirm_count = await confirm.count()
+            if confirm_count != 1:
+                raise WriteRejected(f"Removal step {active_step} expected one confirmation button; count={confirm_count}")
+            if not await confirm.is_enabled():
+                raise WriteRejected(f"Removal step {active_step} confirmation button is disabled")
+
+            active_step = "confirming Moodle file deletion"
+            confirmation_attempted = True
+            await self.click(page, confirm)
+            active_step = "waiting for confirmation dialog to close"
+            await confirm_dialog.first.wait_for(state="hidden", timeout=self.timeout)
+
+            active_step = "waiting for attachment to disappear"
+            try:
+                await filename.first.wait_for(state="hidden", timeout=self.timeout)
+            except PlaywrightError:
+                visible_after_timeout = await self.manager_names(manager)
+                if normalize_filename(name) in normalized_filenames(visible_after_timeout):
+                    raise WriteRejected(
+                        f"Removal step {active_step}: confirmed delete but filename remains visible"
+                    ) from None
+
+            active_step = "verifying refreshed attachment filenames"
+            visible_names = await self.manager_names(manager)
+            if normalize_filename(name) in normalized_filenames(visible_names):
+                raise WriteRejected(f"Removal step {active_step}: filename remains visible after delete")
+            return visible_names
+        except PlaywrightError:
+            outcome = ("outcome may be unknown; inspect Moodle before retrying" if confirmation_attempted
+                       else "delete was not confirmed")
+            raise WriteRejected(f"Removal step {active_step} failed; {outcome}") from None
+
+    @staticmethod
+    def _diagnostic_url(url: str) -> str:
+        parsed = urlsplit(url)
+        return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+
+    @staticmethod
+    def _diagnostic_page_url(url: str) -> str:
+        parsed = urlsplit(url)
+        sensitive = {"sesskey", "token", "access_token", "refresh_token", "password", "authorization", "cookie"}
+        query = urlencode([
+            (key, "[redacted]" if key.casefold() in sensitive else value)
+            for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+        ])
+        return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, ""))
+
+    @staticmethod
+    def _diagnostic_text(text: str) -> str:
+        return re.sub(r"(?i)\b(sesskey|token|password|authorization|cookie)(\s*[:=]\s*)[^\s,;]+",
+                      r"\1\2[redacted]", text)[:500]
+
+    async def diagnose_submission_file_removal(self, assignment_url: str, filename: str) -> dict[str, Any]:
+        """Open the Moodle delete confirmation, gather diagnostics, and stop before confirming."""
+        target = canonical(self.settings.base_url, assignment_url, "/mod/assign/view.php")
+        requested_name = normalize_filename(filename)
+        if not requested_name:
+            raise WriteRejected("Choose the exact submitted filename to inspect")
+        result: dict[str, Any] = {
+            "assignment_url": target,
+            "visible_file_manager_filenames": [],
+            "selected_filename": None,
+            "selected_container_count": 0,
+            "delete_control_selector": ".fp-select:visible .fp-file-delete:visible",
+            "delete_control_count": 0,
+            "visible_confirmation_dialog_selector": ".fp-dlg:visible",
+            "confirmation_dialog_text": "",
+            "visible_confirmation_buttons": [],
+            "current_page_url": "",
+            "console_errors": [],
+            "failed_network_requests": [],
+            "native_dialogs": [],
+            "steps": [],
+            "failed_step": None,
+        }
         async with self.session() as page:
-            plan = self.consume(approval_id, "assignment", confirmed)
-            account, old = await self.assignment_view(page, plan.target)
-            if account != plan.account or old != plan.snapshot:
-                raise WriteRejected("Assignment, account, or existing submission changed; prepare again")
-            mode = plan.payload["mode"]
-            if mode == "finalize":
-                await self.click(page, self.action(page, "Submit assignment"))
-                # Moodle may require an academic-integrity declaration. Never
-                # attest on the student's behalf or click an unknown dialog.
-                if await page.locator('input[type="checkbox"]:visible').count():
-                    raise WriteRejected("Moodle requires a declaration; finish manually. Final outcome is not verified.")
-                if not await page.locator(".submissionstatustable:visible").count():
-                    await self.click(page, self.action(page, "Continue"))
-                expected = old["files"]
-            else:
-                staged, payloads = self.staged_files(plan.payload["files"])
-                if staged != plan.payload["staged"]:
-                    raise WriteRejected("A staged file changed after approval")
-                await self.click(page, self.action(page, "Edit submission" if old["status_code"] in {"draft", "submitted"} else "Add submission"))
+            active_step = "attaching browser diagnostics"
+            seen_network: set[tuple[str, str, int | None, str | None]] = set()
+
+            def on_console(message):
+                if getattr(message, "type", "") == "error":
+                    result["console_errors"].append(self._diagnostic_text(str(getattr(message, "text", ""))))
+
+            def add_network(request, status=None, failure=None):
+                method = str(getattr(request, "method", ""))
+                url = self._diagnostic_url(str(getattr(request, "url", "")))
+                record = (method, url, status, failure)
+                if record not in seen_network:
+                    seen_network.add(record)
+                    result["failed_network_requests"].append({
+                        "method": method, "url": url, "status": status, "failure": failure,
+                    })
+
+            def on_request_failed(request):
+                failure = getattr(request, "failure", None)
+                add_network(request, failure=str(failure) if failure else "request failed")
+
+            def on_response(response):
+                status = int(getattr(response, "status", 0))
+                if status >= 400:
+                    add_network(response.request, status=status, failure="HTTP error response")
+
+            async def on_dialog(dialog):
+                item = {"type": str(dialog.type), "message": self._diagnostic_text(str(dialog.message))}
+                result["native_dialogs"].append(item)
+                # The diagnostic must never accept a destructive confirmation.
+                await dialog.dismiss()
+
+            page.on("console", on_console)
+            page.on("requestfailed", on_request_failed)
+            page.on("response", on_response)
+            page.on("dialog", on_dialog)
+
+            def step(name: str, status: str, **details):
+                result["steps"].append({"step": name, "status": status, **details})
+
+            try:
+                active_step = "opening assignment"
+                account, state = await self.assignment_view(page, target)
+                step(active_step, "ok", assignment_status=state["status_code"])
+                if state["status_code"] not in {"submitted", "draft"}:
+                    step("opening editable submission", "blocked", reason="no editable submission")
+                    result["failed_step"] = "opening editable submission"
+                    return result
+                active_step = "opening editable submission"
+                label = "Edit submission"
+                await self.click(page, self.action(page, label))
+                manager = await self.loaded_file_manager(page)
+                active_step = "reading file-manager filenames"
+                filenames = await self.manager_names(manager)
+                result["visible_file_manager_filenames"] = filenames
+                step(active_step, "ok", filenames=filenames)
+
+                active_step = "locating target filename"
+                target_locator = manager.locator(".fp-filename:visible").filter(
+                    has_text=re.compile(r"^" + re.escape(requested_name) + r"$"))
+                target_count = await target_locator.count()
+                if target_count != 1:
+                    step(active_step, "failed", count=target_count)
+                    result["failed_step"] = active_step
+                    return result
+                step(active_step, "ok", count=target_count)
+
+                active_step = "selecting target filename"
+                await self.click(page, target_locator)
+                selected = page.locator(".fp-select:visible")
+                result["selected_container_count"] = await selected.count()
+                if result["selected_container_count"] != 1:
+                    step(active_step, "failed", selected_container_count=result["selected_container_count"])
+                    result["failed_step"] = active_step
+                    return result
+                name_input = selected.locator(".fp-saveas input")
+                if await name_input.count() == 1:
+                    result["selected_filename"] = normalize_filename(await name_input.input_value())
+                step(active_step, "ok", selected_filename=result["selected_filename"],
+                     selected_container_count=result["selected_container_count"])
+                if result["selected_filename"] != requested_name:
+                    step("verifying selected filename", "failed", expected=requested_name,
+                         observed=result["selected_filename"])
+                    result["failed_step"] = "verifying selected filename"
+                    return result
+
+                active_step = "locating visible delete control"
+                delete_control = page.locator(result["delete_control_selector"])
+                result["delete_control_count"] = await delete_control.count()
+                if result["selected_container_count"] != 1 or result["delete_control_count"] != 1:
+                    step(active_step, "failed", selector=result["delete_control_selector"],
+                         count=result["delete_control_count"])
+                    result["failed_step"] = active_step
+                    return result
+                if not await delete_control.is_enabled():
+                    step(active_step, "failed", selector=result["delete_control_selector"],
+                         count=result["delete_control_count"], disabled=True)
+                    result["failed_step"] = active_step
+                    return result
+                step(active_step, "ok", selector=result["delete_control_selector"], count=1, disabled=False)
+
+                active_step = "opening delete confirmation without confirming"
+                await self.click(page, delete_control)
+                if result["native_dialogs"]:
+                    item = result["native_dialogs"][-1]
+                    step(active_step, "stopped_before_confirmation", native_dialog=item)
+                    return result
+                confirmation = page.locator(result["visible_confirmation_dialog_selector"])
+                await confirmation.first.wait_for(state="visible", timeout=self.timeout)
+                if await confirmation.count() != 1:
+                    step(active_step, "failed", dialog_count=await confirmation.count())
+                    result["failed_step"] = active_step
+                    return result
+                result["confirmation_dialog_text"] = (await confirmation.first.locator(".fp-dlg-text").inner_text()).strip()
+                result["visible_confirmation_buttons"] = await confirmation.first.locator("button:visible").evaluate_all(
+                    "els => els.map(el => ({text: (el.innerText || '').trim(), classes: el.className, disabled: !!el.disabled}))")
+                step(active_step, "stopped_before_confirmation",
+                     dialog_text=result["confirmation_dialog_text"],
+                     buttons=result["visible_confirmation_buttons"])
+                return result
+            except (PlaywrightError, WriteRejected) as exc:
+                step(active_step, "failed", error=self._diagnostic_text(str(exc)))
+                result["failed_step"] = active_step
+                return result
+            finally:
+                result["current_page_url"] = self._diagnostic_page_url(str(page.url))
+                page.remove_listener("console", on_console)
+                page.remove_listener("requestfailed", on_request_failed)
+                page.remove_listener("response", on_response)
+                page.remove_listener("dialog", on_dialog)
+
+    async def prepare_submission_file_removal(self, assignment_url: str, filename: str):
+        target = canonical(self.settings.base_url, assignment_url, "/mod/assign/view.php")
+        requested_name = normalize_filename(filename)
+        if not requested_name:
+            raise WriteRejected("Choose the exact submitted filename to remove")
+        async with self.session() as page:
+            account, state = await self.assignment_view(page, target)
+            if state["status_code"] not in {"draft", "submitted"}:
+                raise WriteRejected("Expected an editable draft or submitted assignment")
+            await self.click(page, self.action(page, "Edit submission"))
+            manager = await self.loaded_file_manager(page)
+            names = normalized_filenames(await self.manager_names(manager))
+            if names.count(requested_name) != 1:
+                raise WriteRejected("The exact filename must appear once in the editable submission")
+            token = self.remember("assignment_file_removal", target, account, state,
+                                  {"filename": requested_name, "draft_files": names})
+            return {"approval_id": token, "expires_in_seconds": PLAN_TTL,
+                    "assignment_url": target, "assignment": self._public_assignment_state(state),
+                    "file": requested_name, "draft_files": names,
+                    "warning": "Removing this file changes the assignment submission. Do not confirm until the user approves."}
+
+    async def remove_submission_file(self, approval_id: str, confirmed: bool):
+        progress: dict[str, str | None] = {"active_step": "starting browser session", "last_completed_step": None}
+        async with self.session() as page:
+            try:
+                progress["active_step"] = "validating approval"
+                plan = self.consume(approval_id, "assignment_file_removal", confirmed)
+                account, old = await self._tracked_step(
+                    progress, "revalidating assignment state", self.assignment_view(page, plan.target))
+                if account != plan.account or old != plan.snapshot:
+                    raise WriteRejected("Assignment, account, or existing submission changed; prepare again")
+                filename = plan.payload["filename"]
+                await self._tracked_step(progress, "opening Edit submission",
+                                         self.click(page, self.action(page, "Edit submission")))
                 await self.browser._require_authenticated_page(page, expected_path="/mod/assign/view.php")
                 if canonical(self.settings.base_url, page.url, "/mod/assign/view.php") != plan.target:
                     raise WriteRejected("Unexpected assignment edit page")
-                if await page.locator('input[type="checkbox"]:visible').count():
-                    raise WriteRejected("Submission requires additional declarations; use Moodle manually")
-                manager = await self.unique(page.locator(".filemanager:visible"))
-                current = await self.manager_names(manager)
-                if sorted(current) != sorted(old["files"]):
-                    raise WriteRejected("Existing draft files differ from the prepared submission")
-                if mode == "replace":
-                    for name in current:
-                        await self.remove_one(page, manager, name)
-                for payload in payloads:
-                    await self.upload_one(page, manager, payload)
-                expected = [f.name for f in staged]
-                if sorted(await self.manager_names(manager)) != sorted(expected):
-                    raise WriteRejected("Draft file list differs; changes were not saved")
-                await self.click(page, self.action(page, "Save changes"))
-            # Fresh page read: never interpret an upload or click as a receipt.
-            account, updated = await self.assignment_view(page, plan.target)
-            verified = (account == plan.account and sorted(updated["files"]) == sorted(expected)
-                        and updated["status_code"] in {"draft", "submitted"}
-                        and (mode != "finalize" or updated["status_code"] == "submitted"))
-            if mode == "replace" and sorted(old["files"]) == sorted(expected):
-                # Same-name replacements require an observable modification.
-                verified = verified and bool(updated["modified"]) and updated["modified"] != old["modified"]
-            return {"verified": verified, "status": updated["status_code"],
-                    "assignment_url": plan.target, "files": updated["files"],
-                    "verification": "Visible filenames and submission status only; server-side hashes are not verified.",
-                    "needs_finalization": updated["status_code"] == "draft",
-                    "warning": None if verified else "Outcome uncertain; inspect Moodle before any retry"}
+                manager = await self._tracked_step(progress, "loading editable file manager", self.loaded_file_manager(page))
+                before = await self._tracked_step(progress, "checking editable draft", self.manager_names(manager))
+                if normalized_filenames(before) != plan.payload["draft_files"] or normalized_filenames(before).count(filename) != 1:
+                    raise WriteRejected("Editable draft changed after preparation; prepare the removal again")
+                await self._tracked_step(progress, f"removing attachment {filename}", self.remove_one(page, manager, filename))
+                after = await self._tracked_step(progress, "verifying refreshed filenames", self.manager_names(manager))
+                expected = list(plan.payload["draft_files"])
+                expected.remove(filename)
+                if normalized_filenames(after) != normalized_filenames(expected):
+                    raise WriteRejected("Editable draft differs from the prepared removal; changes were not saved")
+                await self._tracked_step(progress, "clicking Save changes",
+                                         self.click(page, self.action(page, "Save changes")), "clicked Save changes")
+                _, updated = await self._tracked_step(
+                    progress, "verifying saved assignment state", self.assignment_view(page, plan.target))
+                verified = filename not in updated["files"]
+                return {"verified": verified, "status": updated["status_code"],
+                        "assignment_url": plan.target, "removed_file": filename,
+                        "files": updated["files"],
+                        "warning": None if verified else "Outcome uncertain; inspect Moodle before any further write"}
+            except PlaywrightError:
+                active = progress["active_step"] or "unknown browser interaction"
+                last = progress["last_completed_step"] or "none"
+                raise WriteRejected(
+                    f"Moodle interaction failed during {active}; last completed step: {last}. "
+                    "Outcome may be unknown. Inspect Moodle before retrying."
+                ) from None
+
+    @staticmethod
+    async def _tracked_step(progress: dict[str, str | None], label: str, awaitable,
+                            completed_label: str | None = None):
+        progress["active_step"] = label
+        result = await awaitable
+        progress["last_completed_step"] = completed_label or label
+        progress["active_step"] = None
+        return result
+
+    async def submit_assignment(self, approval_id: str, confirmed: bool):
+        progress: dict[str, str | None] = {"active_step": "starting browser session", "last_completed_step": None}
+        try:
+            async with self.session() as page:
+                progress["active_step"] = "validating approval"
+                try:
+                    return await self._submit_assignment_in_session(page, approval_id, confirmed, progress)
+                except PlaywrightError:
+                    active = progress["active_step"] or "unknown browser interaction"
+                    last = progress["last_completed_step"] or "none"
+                    raise WriteRejected(
+                        f"Moodle interaction failed during {active}; last completed step: {last}. "
+                        "Outcome may be unknown. Inspect Moodle before retrying."
+                    ) from None
+        except PlaywrightError:
+            active = progress["active_step"] or "browser session setup"
+            last = progress["last_completed_step"] or "none"
+            raise WriteRejected(
+                f"Moodle interaction failed during {active}; last completed step: {last}. "
+                "Outcome may be unknown. Inspect Moodle before retrying."
+            ) from None
+
+    async def _submit_assignment_in_session(self, page, approval_id: str, confirmed: bool,
+                                            progress: dict[str, str | None]):
+        plan = self.consume(approval_id, "assignment", confirmed)
+        account, old = await self._tracked_step(
+            progress, "revalidating assignment state", self.assignment_view(page, plan.target))
+        if account != plan.account or old != plan.snapshot:
+            raise WriteRejected("Assignment, account, or existing submission changed; prepare again")
+        mode = plan.payload["mode"]
+        if mode == "finalize":
+            await self._tracked_step(progress, "clicking Submit assignment", self.click(page, self.action(page, "Submit assignment")))
+            # Moodle may require an academic-integrity declaration. Never
+            # attest on the student's behalf or click an unknown dialog.
+            if await page.locator('input[type="checkbox"]:visible').count():
+                raise WriteRejected("Moodle requires a declaration; finish manually. Final outcome is not verified.")
+            if not await page.locator(".submissionstatustable:visible").count():
+                await self._tracked_step(progress, "clicking Continue", self.click(page, self.action(page, "Continue")))
+            expected = old["files"]
+        else:
+            staged, payloads = self.staged_files(plan.payload["files"])
+            if staged != plan.payload["staged"]:
+                raise WriteRejected("A staged file changed after approval")
+            edit_label = "Edit submission" if old["status_code"] in {"draft", "submitted"} else "Add submission"
+            await self._tracked_step(progress, f"opening {edit_label} form", self.click(page, self.action(page, edit_label)))
+            await self.browser._require_authenticated_page(page, expected_path="/mod/assign/view.php")
+            if canonical(self.settings.base_url, page.url, "/mod/assign/view.php") != plan.target:
+                raise WriteRejected("Unexpected assignment edit page")
+            if await page.locator('input[type="checkbox"]:visible').count():
+                raise WriteRejected("Submission requires additional declarations; use Moodle manually")
+            manager = await self._tracked_step(progress, "loading editable file manager", self.loaded_file_manager(page))
+            observed_diagnostics = await self._tracked_step(
+                progress, "reading editable draft baseline", self.manager_diagnostics(manager))
+            current = [item["name"] for item in observed_diagnostics["attachments"]]
+            prepared_diagnostics = plan.payload["draft_diagnostics"]
+            comparison = {
+                "fields": ["normalized_filenames"],
+                "prepared": plan.payload["draft_files"],
+                "observed": observed_diagnostics["normalized_filenames"],
+                "matches": observed_diagnostics["normalized_filenames"] == plan.payload["draft_files"],
+                "draft_id_changed": prepared_diagnostics["draft_id"] != observed_diagnostics["draft_id"],
+            }
+            draft_diagnostics = {
+                "prepared": prepared_diagnostics,
+                "observed": observed_diagnostics,
+                "comparison": comparison,
+            }
+            if not comparison["matches"]:
+                details = json.dumps(draft_diagnostics, ensure_ascii=False, separators=(",", ":"))
+                raise WriteRejected("Editable submission draft changed after preparation; diagnostics=" + details)
+
+            max_files = observed_diagnostics.get("max_files")
+            if max_files is not None and max_files >= 0 and len(staged) > max_files:
+                raise WriteRejected("Staged files exceed Moodle's visible attachment count limit")
+            current_keys = [normalize_filename(name) for name in current]
+            staged_keys = [normalize_filename(item.name) for item in staged]
+            has_name_collision = bool(set(current_keys).intersection(staged_keys))
+            within_visible_limit = (max_files is None or max_files < 0
+                                    or len(current) + len(staged) <= max_files)
+            upload_first = mode != "replace" or (within_visible_limit and not has_name_collision)
+            expected_working = Counter(current_keys)
+
+            async def upload_and_verify(payload):
+                nonlocal expected_working
+                before = await self._tracked_step(
+                    progress, "reading editable file list before upload", self.manager_names(manager))
+                if Counter(normalize_filename(name) for name in before) != expected_working:
+                    raise WriteRejected("Editable draft changed before upload; existing attachments were left in place")
+                await self._tracked_step(
+                    progress, f"uploading staged attachment {payload['name']}",
+                    self.upload_one(page, manager, payload), f"uploaded staged attachment {payload['name']}")
+                after = await self._tracked_step(
+                    progress, f"reading editable file list after uploading {payload['name']}",
+                    self.manager_names(manager), f"read editable file list after uploading {payload['name']}")
+                expected_after = expected_working.copy()
+                expected_after[normalize_filename(payload["name"])] += 1
+                actual_after = Counter(normalize_filename(name) for name in after)
+                if actual_after != expected_after:
+                    raise WriteRejected(
+                        f"Uploaded attachment {payload['name']} was not independently visible; "
+                        "existing attachments were left in the editable draft"
+                    )
+                expected_working = expected_after
+                progress["last_completed_step"] = f"verified staged attachment {payload['name']}"
+
+            async def remove_originals():
+                nonlocal expected_working
+                for name in current:
+                    before = await self._tracked_step(
+                        progress, "checking editable draft before removing original", self.manager_names(manager))
+                    if Counter(normalize_filename(item) for item in before) != expected_working:
+                        raise WriteRejected("Editable draft changed before original attachments could be removed")
+                    await self._tracked_step(
+                        progress, f"removing existing attachment {name}", self.remove_one(page, manager, name),
+                        f"removed existing attachment {name}")
+                    key = normalize_filename(name)
+                    expected_working[key] -= 1
+                    if expected_working[key] <= 0:
+                        del expected_working[key]
+                    after = await self._tracked_step(
+                        progress, "verifying original attachment removal", self.manager_names(manager))
+                    if Counter(normalize_filename(item) for item in after) != expected_working:
+                        raise WriteRejected("Editable draft changed while removing original attachments")
+
+            if mode == "replace" and not upload_first:
+                await remove_originals()
+            for payload in payloads:
+                await upload_and_verify(payload)
+            if mode == "replace" and upload_first:
+                after_uploads = await self._tracked_step(
+                    progress, "checking editable draft before removing originals", self.manager_names(manager),
+                    "checked editable draft before removing originals")
+                expected_with_uploads = Counter(normalize_filename(name) for name in current)
+                expected_with_uploads.update(normalize_filename(item.name) for item in staged)
+                if Counter(normalize_filename(name) for name in after_uploads) != expected_with_uploads:
+                    raise WriteRejected("Editable draft changed before original attachments could be removed")
+                await remove_originals()
+            expected = [f.name for f in staged]
+            visible_names = await self._tracked_step(progress, "checking editable draft file list", self.manager_names(manager))
+            if normalized_filenames(visible_names) != normalized_filenames(expected):
+                raise WriteRejected("Draft file list differs; changes were not saved")
+            await self._tracked_step(progress, "clicking Save changes",
+                                     self.click(page, self.action(page, "Save changes")), "clicked Save changes")
+        # Fresh page read: never interpret an upload or click as a receipt.
+        account, updated = await self._tracked_step(
+            progress, "verifying saved assignment state", self.assignment_view(page, plan.target))
+        verified = (account == plan.account and normalized_filenames(updated["files"]) == normalized_filenames(expected)
+                    and updated["status_code"] in {"draft", "submitted"}
+                    and (mode != "finalize" or updated["status_code"] == "submitted"))
+        if mode == "replace" and normalized_filenames(old["files"]) == normalized_filenames(expected):
+            # Same-name replacements require an observable modification.
+            verified = verified and bool(updated["modified"]) and updated["modified"] != old["modified"]
+            old_attachments = set(old.get("attachment_fingerprints", []))
+            new_attachments = set(updated.get("attachment_fingerprints", []))
+            if old_attachments and new_attachments:
+                verified = verified and old_attachments != new_attachments
+        return {"verified": verified, "status": updated["status_code"],
+                "assignment_url": plan.target, "files": updated["files"],
+                **({"draft_diagnostics": draft_diagnostics} if mode != "finalize" else {}),
+                "verification": "Visible filenames and submission status only; server-side hashes are not verified.",
+                "needs_finalization": updated["status_code"] == "draft",
+                "warning": None if verified else "Outcome uncertain; inspect Moodle before any retry"}
 
     async def verify_submission(self, assignment_url: str):
         target = canonical(self.settings.base_url, assignment_url, "/mod/assign/view.php")
         async with self.session() as page:
             _, state = await self.assignment_view(page, target)
-            return {"assignment_url": target, **state}
+            return {"assignment_url": target, **self._public_assignment_state(state)}
 
     async def quiz_view(self, page, target):
         account = await self.goto(page, target, "/mod/quiz/view.php")

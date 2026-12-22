@@ -546,20 +546,26 @@ def missing_linux_libraries() -> list[str]:
     return missing
 
 
-def login_if_needed(*, assume_yes: bool, dry_run: bool = False) -> str:
+def login_if_needed(*, assume_yes: bool, dry_run: bool = False, save_credentials: bool = False) -> str:
     """Reuse a valid session or open the headed first-login flow."""
     if dry_run:
         return "dry-run"
     env = _project_environment(find_uv() or Path("uv"))
     state = auth_status()
-    if state.get("state") == "connected":
+    if state.get("state") == "connected" and not save_credentials:
         print("Existing UIT authentication is valid; leaving it untouched.")
         return "connected"
-    print(f"Saved authentication is {state.get('state', 'unavailable')}.")
-    if not ask_yes_no("Open a browser to log in to UIT Moodle now?", assume_yes=assume_yes):
+    if save_credentials:
+        print("Opening UIT login to opt in to local keyring credential storage.")
+    else:
+        print(f"Saved authentication is {state.get('state', 'unavailable')}.")
+    if not save_credentials and not ask_yes_no("Open a browser to log in to UIT Moodle now?", assume_yes=assume_yes):
         print("Skipping login. Run 'uit-mcp-login' (Linux) or .venv\\Scripts\\uit-mcp-login.exe (Windows) later.")
         return "skipped"
-    result = _run([venv_script("uit-mcp-login")], env=env)
+    login_args = [venv_script("uit-mcp-login")]
+    if save_credentials:
+        login_args.append("--save-credentials")
+    result = _run(login_args, env=env)
     if result.returncode != 0:
         detail = result.stderr or result.stdout
         raise SetupError(f"Interactive UIT login did not complete:\n{detail}")
@@ -679,7 +685,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Install, repair, or verify uit-mcp.")
     parser.add_argument("--yes", action="store_true", help="Accept install and registration prompts")
     parser.add_argument("--dry-run", action="store_true", help="Report actions without changing files")
-    parser.add_argument("--skip-login", action="store_true", help="Do not open the Moodle login window")
+    login_group = parser.add_mutually_exclusive_group()
+    login_group.add_argument("--skip-login", action="store_true", help="Do not open the Moodle login window")
+    login_group.add_argument("--save-credentials", action="store_true", help="Explicitly opt in to saving credentials in the local OS keyring")
     parser.add_argument("--no-codex", action="store_true", help="Do not register the MCP server with Codex")
     args = parser.parse_args(argv)
     started = time.monotonic()
@@ -698,7 +706,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.skip_login:
             print("Skipping Moodle login by request.")
         else:
-            login_if_needed(assume_yes=args.yes, dry_run=args.dry_run)
+            save_credentials = args.save_credentials
+            if not save_credentials and not args.yes:
+                print("Optional: save your credentials in the local OS keyring for automatic re-login after session expiry.")
+                save_credentials = ask_yes_no("Save credentials in the local OS keyring?", assume_yes=False)
+            login_if_needed(assume_yes=args.yes, dry_run=args.dry_run, save_credentials=save_credentials)
         if args.no_codex:
             print("Skipping Codex registration by request.")
         else:

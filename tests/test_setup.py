@@ -213,6 +213,81 @@ def test_failed_streamed_subprocess_keeps_error_output(capsys: pytest.CaptureFix
     assert "download failed" in output.out
 
 
+def _fake_setup_entry(monkeypatch: pytest.MonkeyPatch, observed: list[bool]) -> None:
+    uv = Path("/fake/uv")
+    codex = Path("/fake/codex")
+    monkeypatch.setattr(setup, "install_uv", lambda **_: uv)
+    monkeypatch.setattr(setup, "find_codex", lambda: codex)
+    monkeypatch.setattr(setup, "sync_environment", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(setup, "install_playwright", lambda **_kwargs: None)
+    monkeypatch.setattr(setup, "login_if_needed", lambda *, assume_yes, dry_run=False, save_credentials=False: observed.append(save_credentials) or "connected")
+    monkeypatch.setattr(setup, "verify_installation", lambda **_kwargs: None)
+
+
+def test_setup_credentials_remain_opt_in_even_with_yes(monkeypatch: pytest.MonkeyPatch) -> None:
+    observed: list[bool] = []
+    _fake_setup_entry(monkeypatch, observed)
+
+    assert setup.main(["--yes", "--dry-run", "--no-codex"]) == 0
+
+    assert observed == [False]
+
+
+def test_setup_explicit_credential_flag_enables_login_enrollment(monkeypatch: pytest.MonkeyPatch) -> None:
+    observed: list[bool] = []
+    _fake_setup_entry(monkeypatch, observed)
+
+    assert setup.main(["--save-credentials", "--dry-run", "--no-codex"]) == 0
+
+    assert observed == [True]
+
+
+def test_interactive_setup_offers_credential_saving_and_forwards_yes(monkeypatch: pytest.MonkeyPatch) -> None:
+    observed: list[bool] = []
+    prompts: list[str] = []
+    _fake_setup_entry(monkeypatch, observed)
+    monkeypatch.setattr(setup, "ask_yes_no", lambda question, **_kwargs: prompts.append(question) or True)
+
+    assert setup.main(["--dry-run", "--no-codex"]) == 0
+
+    assert len(prompts) == 1 and "local OS keyring" in prompts[0]
+    assert observed == [True]
+
+
+def test_yes_setup_does_not_prompt_or_enable_credential_saving(monkeypatch: pytest.MonkeyPatch) -> None:
+    observed: list[bool] = []
+    prompts: list[str] = []
+    _fake_setup_entry(monkeypatch, observed)
+    monkeypatch.setattr(setup, "ask_yes_no", lambda question, **_kwargs: prompts.append(question) or True)
+
+    assert setup.main(["--yes", "--dry-run", "--no-codex"]) == 0
+
+    assert prompts == []
+    assert observed == [False]
+
+
+def test_setup_rejects_save_credentials_with_skip_login(monkeypatch: pytest.MonkeyPatch) -> None:
+    observed: list[bool] = []
+    _fake_setup_entry(monkeypatch, observed)
+
+    with pytest.raises(SystemExit) as caught:
+        setup.main(["--save-credentials", "--skip-login", "--dry-run", "--no-codex"])
+    assert caught.value.code == 2
+    assert observed == []
+
+
+def test_explicit_save_credentials_runs_login_flag_even_when_session_is_valid(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+    monkeypatch.setattr(setup, "auth_status", lambda: {"state": "connected"})
+    monkeypatch.setattr(setup, "_project_environment", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(setup, "_run", lambda args, **_kwargs: calls.append(args) or setup.CommandResult(0, "", ""))
+    monkeypatch.setattr(setup, "venv_script", lambda name: Path("/fake/bin") / name)
+
+    assert setup.login_if_needed(assume_yes=False, save_credentials=True) == "connected"
+
+    assert calls == [[Path("/fake/bin/uit-mcp-login"), "--save-credentials"]]
+
+
 def test_install_playwright_status_and_retry_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     uv = _fake_executable(tmp_path / "bin" / "uv", "#!/bin/sh\necho 'download stalled'\nexit 2\n")
     monkeypatch.setattr(setup, "_project_environment", lambda _uv, *, offline=False: {})

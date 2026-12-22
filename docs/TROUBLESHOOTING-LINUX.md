@@ -127,3 +127,7 @@ codex mcp list --json
 ```
 
 Start a new Codex session from `/tmp` or your home directory and ask for `get_auth_status`. A `connected` state confirms authentication; a successful tool call confirms the MCP process started outside the repository.
+
+### Optional automatic reauthentication
+
+To enroll credentials, run `uv run --no-sync python -m uit_mcp.setup --save-credentials` and complete the visible UIT login. This requires a working, unlocked desktop keyring (for example, Secret Service). If keyring support is unavailable, enrollment and recovery stop without writing credentials to a file. Status and removal are available with `uv run --no-sync uit-mcp-login --credential-status` and `uv run --no-sync uit-mcp-login --disable-saved-credentials`. See [authentication setup](AUTHENTICATION.md) for the local-storage and confirmed-origin behavior.

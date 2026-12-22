@@ -12,6 +12,7 @@ Các tính năng chính sử dụng chế độ trình duyệt (`UIT_MCP_BACKEND
 | `get_resource_content` | Đọc nội dung trang, thư mục, sách hoặc thông tin liên kết. |
 | `download_resource`, `download_resources` | Tải một hoặc nhiều tài liệu Moodle. |
 | `read_resource`, `read_resources` | Trích xuất nội dung tài liệu đã tải (PDF, TXT, DOCX, PPTX...). |
+| `convert_resource` | Chuyển PPTX sang PDF bằng LibreOffice cục bộ khi được gọi rõ ràng; giữ nguyên file nguồn và không ghi đè PDF có sẵn. |
 | `list_stored_resources` | Xem danh sách tài liệu lưu trên máy. |
 | `discover_google_drive_folder`, `download_google_drive_folder` | Liệt kê và tải tài liệu trong thư mục Google Drive công khai. |
 
@@ -27,6 +28,8 @@ Các tính năng chính sử dụng chế độ trình duyệt (`UIT_MCP_BACKEND
 | `get_assignment_feedback` | Xem nhận xét, rubric, điểm và nội dung bài nộp trực tuyến nếu có. |
 | `get_grades` | Xem điểm từng môn hoặc tổng quan kết quả học tập. |
 | `prepare_submission`, `submit_assignment`, `verify_submission` | Chuẩn bị, thực hiện và kiểm tra việc nộp file. |
+| `diagnose_submission_file_removal` | Mở hộp xác nhận xóa file để chẩn đoán, không xác nhận hoặc lưu thay đổi. |
+| `prepare_submission_file_removal`, `remove_submission_file` | Xem trước và xóa một file cụ thể khỏi bài nộp sau khi có phê duyệt. |
 
 ## Quiz
 
@@ -56,6 +59,12 @@ Các tính năng chính sử dụng chế độ trình duyệt (`UIT_MCP_BACKEND
 | `get_capabilities` | Xem chế độ hoạt động và các chức năng đang bật. |
 
 ## Mức độ kiểm chứng
+
+`read_resource` và `read_resources` cũng trả về các phương trình OMML gốc theo thứ tự slide của PPTX, cùng OMML thô, LaTeX best-effort và danh sách cấu trúc chưa hỗ trợ. LaTeX sinh ra không phải bản nguồn LaTeX nguyên gốc. PDF do LibreOffice xuất không được đảm bảo giữ MathML, LaTeX, khả năng chỉnh sửa phương trình hay hình ảnh giống hệt PPTX.
+
+`convert_resource` là tùy chọn và cần cài LibreOffice trên máy chủ; không có API chuyển đổi bên ngoài. Fixture cục bộ dùng `mc:AlternateContent`: PowerPoint nhận OMML chỉnh sửa được, còn LibreOffice nhận bản thay thế văn bản. Thử nghiệm bằng LibreOffice 26.8.3.1 cho PDF một trang có thể trích xuất các bản thay thế; `pdfimages -list` không tìm thấy ảnh raster. Bản thay thế vẫn là văn bản tuyến tính, không giữ kiểu trình bày toán học, OMML, LaTeX gốc hay khả năng chỉnh sửa công thức trong PDF. Kết quả này chỉ được xác minh cho fixture, không đảm bảo với tài liệu tùy ý.
+
+Chẩn đoán thay thế bài nộp chỉ đọc danh sách file đang hiển thị khi chuẩn bị và khi mở lại biểu mẫu, gồm tên đã chuẩn hóa, ID file/draft và thông tin kích thước mà Moodle hiển thị. Xung đột được quyết định từ danh sách tên đã chuẩn hóa; ID được ghi để chẩn đoán việc Moodle tạo lại draft khi mở biểu mẫu.
 
 Kiểm tra thực tế gần nhất: **17/12/2026**.
 

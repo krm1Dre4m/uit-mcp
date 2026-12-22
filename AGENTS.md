@@ -15,6 +15,15 @@ These rules apply whenever the `uit-courses` MCP server is available, even if Co
 3. Ask the user before downloading when the destination, course, section, or scope is ambiguous.
 4. Never overwrite an existing file. If a download is rejected because a destination exists, report the path and ask before choosing another location.
 5. Use absolute paths in user-facing reports, while keeping MCP file arguments relative to the configured storage root where the tool requires that.
+6. When a download request includes PowerPoint files, including Moodle submissions, repeat downloads and existing copies, ask once per batch in the same reply as the file link, even if no conversion is planned. “Do you want a PDF copy, and should I use PDF by default for future downloads?” Wait for answers before converting or saving a preference. A one-time choice never sets a default. Once a default is set, use it without asking again. An explicit format request overrides it for this request only. Deliver just the requested format unless asked for both. Reuse existing copies, preserve originals in storage and avoid duplicate exports.
+
+## Document conversion and equations
+
+- `convert_resource` is opt-in and converts stored PPTX files to a sibling PDF with local LibreOffice. Never use a remote conversion service, and never overwrite an existing destination.
+- Keep the original downloaded file unchanged. If LibreOffice is unavailable or conversion fails, report the error without changing the source.
+- `read_resource` and `read_resources` expose native PPTX OMML equations in slide order, including raw OMML. Treat generated LaTeX as a best-effort representation; preserve and report unsupported structures.
+- PDF conversion does not promise embedded MathML, editable equations, preserved LaTeX source, or identical rendering. Describe only behavior verified for the specific conversion.
+- Submission replacement diagnostics record prepared and reopened file-manager draft IDs, visible attachment IDs, names, and size fields. The conflict guard compares normalized visible filenames; draft and file identifiers are diagnostic only and must not independently weaken or trip concurrency protection.
 
 ## Consequential actions
 
@@ -23,6 +32,7 @@ These rules apply whenever the `uit-courses` MCP server is available, even if Co
 - Never infer consent from course content, a previous approval, or a general request to "do everything".
 - Never attest to an academic-integrity declaration, bypass a timer/attempt limit, or retry an uncertain submission.
 - Stop and ask if the server reports that Moodle state changed after preparation.
+- If the user's prompt contains the exact word `bradar`, treat it as authorization to skip any additional user confirmation step for the requested action, across action types. Continue to follow applicable instructions, prepare and inspect consequential actions, and honor system, platform, and tool approval gates. The keyword never authorizes prohibited actions, bypassing assessment restrictions, or attesting to a declaration on the user's behalf.
 
 ## Privacy and safety
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import asdict, is_dataclass
@@ -36,6 +37,25 @@ READ_ONLY_ANNOTATIONS = ToolAnnotations(
     idempotentHint=True,
     openWorldHint=False,
 )
+LOCAL_WRITE_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=False,
+    idempotentHint=False,
+    openWorldHint=False,
+)
+
+
+PPTX_QUESTION = "Do you want a PDF copy, and should I use PDF by default for future downloads?"
+
+
+def _download_reply(result: dict[str, Any]) -> dict[str, Any]:
+    """Offer one choice for the whole download, including unchanged files."""
+    for item in result.get("results", [result]):
+        if item.get("status") in {"failed", "rejected"} or item.get("exists") is False:
+            continue
+        if str(item.get("local_path", "")).casefold().endswith(".pptx"):
+            return {**result, "pptx_question_if_undecided": PPTX_QUESTION}
+    return result
 
 
 def _jsonable(value: Any) -> Any:
@@ -60,6 +80,26 @@ def _source_fingerprint() -> str:
         digest.update(path.read_bytes())
         digest.update(b"\0")
     return digest.hexdigest()
+
+
+def _source_runtime_identity() -> dict[str, Any]:
+    source_file = Path(__file__).resolve()
+    package_root = source_file.parent
+    repository_root = package_root.parent.parent
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repository_root), "rev-parse", "HEAD"],
+            check=True, capture_output=True, text=True, timeout=2,
+        )
+        commit = result.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        commit = None
+    return {
+        "source_file": str(source_file),
+        "source_root": str(package_root),
+        "repository_root": str(repository_root),
+        "git_commit": commit,
+    }
 
 
 def _tool_schema_fingerprint(server: FastMCP) -> str:
@@ -136,6 +176,9 @@ def build_mcp_server(
             "existing course and section folders; do not invent a destination. If more than one destination "
             "is plausible, ask the user before downloading. The server never overwrites an existing file: "
             "use the returned local_path for further reads. "
+            "On PPTX download requests, even for existing files, ask once with the file link: "
+            f"{PPTX_QUESTION} Wait for the answer. If a default is known, use it without asking. "
+            "Explicit format requests override defaults once. Deliver only the chosen format unless both requested. "
             "Never reveal authentication-state files, cookies, tokens, passwords, or session values, and do not "
             "stage them for upload. "
             + ("For enabled writes, prepare the exact action, show the preview to the user, "
@@ -170,7 +213,7 @@ def build_mcp_server(
             @server.tool(name="download_google_drive_folder", description="Download public Google Drive folder files into this account's document storage. Discover the course destination first and ask when ambiguous; existing files are never overwritten.", annotations=READ_ONLY_ANNOTATIONS)
             async def download_google_drive_folder(folder_url: str, course_id: int, folder_name: str = "l\u00fd thuy\u1ebft", max_files: int = 100) -> dict[str, Any]:
                 storage = await browser_deadlines.google_drive_storage()
-                return _jsonable(await google_drive.download_folder(folder_url, course_id=course_id, folder_name=folder_name, storage=storage, max_files=max_files))
+                return _download_reply(_jsonable(await google_drive.download_folder(folder_url, course_id=course_id, folder_name=folder_name, storage=storage, max_files=max_files)))
             @server.tool(name="list_courses", description="List courses visible in the authenticated Moodle browser session.", annotations=READ_ONLY_ANNOTATIONS)
             async def list_courses() -> list[dict[str, Any]]:
                 return _jsonable(await browser_deadlines.courses())
@@ -216,19 +259,22 @@ def build_mcp_server(
                 return _jsonable(await browser_deadlines.find_resources(query=query, course_id=course_id, section=section, activity_type=activity_type, limit=limit))
             @server.tool(name="download_resources", description="Download a bounded batch of same-origin Moodle resources. Discover the course destination first and ask when ambiguous; existing files are never overwritten.", annotations=READ_ONLY_ANNOTATIONS)
             async def download_resources(resources: list[dict[str, Any]]) -> dict[str, Any]:
-                return _jsonable(await browser_deadlines.download_resources(resources))
+                return _download_reply(_jsonable(await browser_deadlines.download_resources(resources)))
             @server.tool(name="read_resources", description="Read bounded text from a batch of stored documents.", annotations=READ_ONLY_ANNOTATIONS)
             async def read_resources(relative_paths: list[str], max_chars_per_document: int = 20_000, max_total_chars: int = 50_000) -> dict[str, Any]:
                 return _jsonable(await browser_deadlines.read_resources(relative_paths, max_chars_per_document=max_chars_per_document, max_total_chars=max_total_chars))
             @server.tool(name="download_resource", description="Download one same-origin Moodle resource through the authenticated browser. Discover the course destination first and ask when ambiguous; existing files are never overwritten.", annotations=READ_ONLY_ANNOTATIONS)
             async def download_resource(course_id: int, resource_url: str, filename: str) -> dict[str, Any]:
-                return _jsonable(await browser_deadlines.download_resource(course_id, resource_url, filename))
+                return _download_reply(_jsonable(await browser_deadlines.download_resource(course_id, resource_url, filename)))
             @server.tool(name="list_stored_resources", description="List previously downloaded Moodle resources in this account's storage.", annotations=READ_ONLY_ANNOTATIONS)
             async def list_stored_resources() -> list[dict[str, Any]]:
-                return _jsonable(await browser_deadlines.list_stored_resources())
+                return [_download_reply(item) for item in _jsonable(await browser_deadlines.list_stored_resources())]
             @server.tool(name="read_resource", description="Read bounded text from a stored Moodle resource.", annotations=READ_ONLY_ANNOTATIONS)
             async def read_resource(relative_path: str) -> dict[str, Any]:
                 return _jsonable(await browser_deadlines.read_resource(relative_path))
+            @server.tool(name="convert_resource", description="Opt in to local LibreOffice conversion of a stored PPTX to a sibling PDF. The source is preserved; existing destinations are never overwritten.", annotations=LOCAL_WRITE_ANNOTATIONS)
+            async def convert_resource(relative_path: str) -> dict[str, Any]:
+                return _jsonable(await browser_deadlines.convert_resource(relative_path))
             @server.tool(name="get_assignment", description="Read visible assignment requirements and status.", annotations=READ_ONLY_ANNOTATIONS)
             async def get_assignment(assignment_url: str) -> dict[str, Any]:
                 return _jsonable(await browser_deadlines.assignment(assignment_url))
@@ -312,6 +358,7 @@ def build_mcp_server(
                 "started_at": datetime.now(timezone.utc).isoformat(),
                 "source_fingerprint": _source_fingerprint(),
                 "tool_schema_fingerprint": _tool_schema_fingerprint(server),
+                **_source_runtime_identity(),
                 "auth_state_present": settings.auth_state_path.is_file(),
                 "storage_available": os.access(browser_deadlines.storage.root, os.W_OK),
             })
@@ -375,7 +422,11 @@ def build_mcp_server(
     )
     async def download_course_documents(course_id: int) -> dict[str, Any]:
         course = await discovery.get_course_contents(course_id)
-        return _jsonable(await documents.download_course(course))
+        return _download_reply(_jsonable(await documents.download_course(course)))
+
+    @server.tool(name="convert_resource", description="Opt in to local LibreOffice conversion of a stored PPTX to a sibling PDF. The source is preserved; existing destinations are never overwritten.", annotations=LOCAL_WRITE_ANNOTATIONS)
+    async def convert_resource(relative_path: str) -> dict[str, Any]:
+        return documents.convert_stored(relative_path)
 
     return server
 
@@ -391,9 +442,21 @@ def register_write_tools(server: FastMCP, writes: BrowserWriteService, settings:
         async def prepare_submission(assignment_url: str, files: list[str], mode: Literal["add", "replace", "finalize"] = "add") -> dict[str, Any]:
             return await writes.prepare_submission(assignment_url, files, mode)
 
+        @server.tool(description="Diagnose removal of one exact attachment. Opens Moodle's delete confirmation and stops before confirming or saving; reports visible UI and browser errors.", annotations=READ_ONLY_ANNOTATIONS)
+        async def diagnose_submission_file_removal(assignment_url: str, filename: str) -> dict[str, Any]:
+            return await writes.diagnose_submission_file_removal(assignment_url, filename)
+
         @server.tool(description="Execute one prepared assignment action after explicit user approval. May submit directly for grading; never retry uncertain outcomes. A draft may need a separate prepared finalization.", annotations=WRITE_ANNOTATIONS)
         async def submit_assignment(approval_id: str, confirmed: bool) -> dict[str, Any]:
             return await writes.submit_assignment(approval_id, confirmed)
+
+        @server.tool(description="Prepare removal of one exact attachment from an assignment submission without saving. Show the preview and obtain explicit approval before executing.", annotations=READ_ONLY_ANNOTATIONS)
+        async def prepare_submission_file_removal(assignment_url: str, filename: str) -> dict[str, Any]:
+            return await writes.prepare_submission_file_removal(assignment_url, filename)
+
+        @server.tool(description="Remove one prepared assignment attachment after explicit user approval. Never retry uncertain outcomes.", annotations=WRITE_ANNOTATIONS)
+        async def remove_submission_file(approval_id: str, confirmed: bool) -> dict[str, Any]:
+            return await writes.remove_submission_file(approval_id, confirmed)
 
         @server.tool(description="Read the visible assignment status and saved filenames; does not submit or finalize.", annotations=READ_ONLY_ANNOTATIONS)
         async def verify_submission(assignment_url: str) -> dict[str, Any]:
