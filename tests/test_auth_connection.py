@@ -350,3 +350,74 @@ def test_save_interactive_auth_state_preserves_existing_file_on_failure(tmp_path
         auth_module.save_interactive_auth_state(Settings(auth_state_path=path))
     assert path.read_text(encoding="utf-8") == "old"
     assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_credential_enrollment_stores_only_confirmed_https_origins(capsys: pytest.CaptureFixture[str]) -> None:
+    class Store:
+        saved = None
+
+        def save(self, credentials):
+            self.saved = credentials
+
+    secret_prompts = []
+    confirmed = []
+    store = Store()
+
+    auth_module.save_credentials_interactively(
+        "https://courses.uit.edu.vn",
+        ["https://courses.uit.edu.vn", "https://sso.uit.edu.vn", "https://other.example.test"],
+        store,
+        secret_prompt=lambda prompt: secret_prompts.append(prompt) or ("24520001" if prompt == "MSSV: " else "hidden-test-password"),
+        confirm_origin=lambda origin: confirmed.append(origin) or origin == "https://sso.uit.edu.vn",
+    )
+
+    assert store.saved.mssv == "24520001"
+    assert store.saved.password == "hidden-test-password"
+    assert store.saved.confirmed_origins == ("https://courses.uit.edu.vn", "https://sso.uit.edu.vn")
+    assert secret_prompts == ["MSSV: ", "Password: "]
+    assert set(confirmed) == {"https://sso.uit.edu.vn", "https://other.example.test"}
+    assert capsys.readouterr().out == ""
+
+
+def test_credential_enrollment_origin_capture_ignores_iframe_and_http() -> None:
+    class Frame:
+        def __init__(self, url):
+            self.url = url
+
+    main = Frame("https://courses.uit.edu.vn/login/index.php")
+    iframe = Frame("https://embedded.example.test/login")
+    page = SimpleNamespace(main_frame=main)
+    origins = set()
+
+    auth_module._record_main_frame_origin(page, main, origins)
+    auth_module._record_main_frame_origin(page, iframe, origins)
+    main.url = "http://insecure.example.test/login"
+    auth_module._record_main_frame_origin(page, main, origins)
+
+    assert origins == {"https://courses.uit.edu.vn"}
+
+
+def test_login_credential_management_cli_never_prints_credential_values(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    class Store:
+        deleted = False
+
+        def enabled(self):
+            return True
+
+        def delete(self):
+            self.deleted = True
+            return True
+
+    store = Store()
+    monkeypatch.setattr(auth_module, "KeyringCredentialStore", lambda: store)
+
+    auth_module.main(["--credential-status"])
+    status_output = capsys.readouterr().out
+    auth_module.main(["--disable-saved-credentials"])
+    delete_output = capsys.readouterr().out
+
+    assert status_output.strip() == "Saved credential reauthentication: enabled"
+    assert delete_output.strip() == "Saved credential reauthentication disabled"
+    assert store.deleted is True
+    assert "24520001" not in status_output + delete_output
+    assert "hidden-test-password" not in status_output + delete_output
