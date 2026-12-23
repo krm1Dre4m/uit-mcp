@@ -43,11 +43,11 @@ uv run --no-sync uit-mcp-doctor
 
 Sau khi cài, mở một phiên Codex mới ở bất kỳ thư mục nào và hỏi:
 
-Trong lần cài đặt tương tác, `./setup.sh` hoặc `setup.ps1` sẽ hỏi riêng liệu bạn có muốn bật tự đăng nhập lại sau khi phiên hết hạn hay không. Chọn Yes để lưu thông tin trong keyring cục bộ của hệ điều hành; mặc định là No. `--yes` không bật lưu thông tin. Xem [hướng dẫn xác thực](docs/AUTHENTICATION.md) để biết cách xác nhận miền SSO, kiểm tra trạng thái và xóa thông tin đã lưu.
-
 - "Tuần này mình có deadline nào?"
 - "Tìm slide môn CS115 và cho mình biết chúng nằm ở đâu."
 - "Tổng hợp những câu mình làm sai trong quiz đã công bố kết quả."
+
+Trong lần cài đặt tương tác, `./setup.sh` hoặc `setup.ps1` sẽ hỏi riêng liệu bạn có muốn bật tự đăng nhập lại sau khi phiên hết hạn hay không. Chọn Yes để lưu thông tin trong keyring cục bộ của hệ điều hành; mặc định là No. `--yes` không bật lưu thông tin. Xem [hướng dẫn xác thực](docs/AUTHENTICATION.md) để biết cách xác nhận miền SSO, kiểm tra trạng thái và xóa thông tin đã lưu.
 
 Không cần sửa `config.toml`, kích hoạt `.venv`, hay cài từng gói Python.
 
