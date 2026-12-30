@@ -831,3 +831,106 @@ async def test_browser_download_refuses_to_overwrite_unrelated_existing_file(tmp
         await service.download_resource(7, url, "lecture.txt")
 
     assert target.read_bytes() == b"hand-edited notes"
+
+
+@pytest.mark.asyncio
+async def test_browser_course_contents_normalizes_inline_folder_url_to_folder_view(tmp_path: Path) -> None:
+    class _InlineFolderPage(_Page):
+        def locator(self, selector: str) -> _ModuleLocator:
+            if selector == "li.section":
+                return _ModuleLocator([{
+                    "id": "10206",
+                    "number": "3",
+                    "name": "THỰC HÀNH",
+                    "link": "",
+                    "has_sectionname": True,
+                    "hidden": False,
+                    "activity_count": 3,
+                    "activities": [
+                        {
+                            "id": 21246,
+                            "name": "TÀI LIỆU THỰC HÀNH",
+                            "href": "https://courses.example.test/pluginfile.php/89756/mod_folder/content/0/Lab%205/Lab%205.pdf?forcedownload=1",
+                            "module_type": "folder",
+                        },
+                        {
+                            "id": 21247,
+                            "name": "Empty inline folder",
+                            "href": "",
+                            "module_type": "folder",
+                        },
+                        {
+                            "id": 21248,
+                            "name": "Lecture PDF",
+                            "href": "https://courses.example.test/mod/resource/view.php?id=21248",
+                            "module_type": "resource",
+                        },
+                    ],
+                }])
+            return _ModuleLocator([])
+
+        async def evaluate(self, _script: str) -> object:
+            return "111"
+
+    service = BrowserDeadlineService(
+        Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path),
+        page=_InlineFolderPage(),
+    )
+    result = await service.course_contents(1229)
+    activities = result["sections"][0]["activities"]
+    assert [(item["id"], item["activity_type"], item["url"]) for item in activities] == [
+        (21246, "folder", "https://courses.example.test/mod/folder/view.php?id=21246"),
+        (21247, "folder", "https://courses.example.test/mod/folder/view.php?id=21247"),
+        (21248, "resource", "https://courses.example.test/mod/resource/view.php?id=21248"),
+    ]
+    assert result["warnings"] == []
+
+
+@pytest.mark.asyncio
+async def test_browser_find_resources_allows_none_and_all_activity_types(tmp_path: Path) -> None:
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from uit_mcp.mcp_server import build_mcp_server
+
+    class _MixedDiscoveryService(BrowserDeadlineService):
+        async def course_contents(self, course_id: int) -> dict[str, object]:
+            return {
+                "course_id": course_id,
+                "sections": [{
+                    "id": 1,
+                    "number": 1,
+                    "name": "Unit 1",
+                    "activities": [
+                        {"id": 1, "name": "Slides", "activity_type": "resource", "module_type": "resource", "url": "https://courses.example.test/mod/resource/view.php?id=1"},
+                        {"id": 2, "name": "Folder", "activity_type": "folder", "module_type": "folder", "url": "https://courses.example.test/mod/folder/view.php?id=2"},
+                        {"id": 3, "name": "Drive Link", "activity_type": "url", "module_type": "url", "url": "https://courses.example.test/mod/url/view.php?id=3"},
+                        {"id": 4, "name": "Quiz 1", "activity_type": "quiz", "module_type": "quiz", "url": "https://courses.example.test/mod/quiz/view.php?id=4"},
+                    ],
+                }],
+                "warnings": [],
+            }
+
+    settings = Settings(base_url="https://courses.example.test", backend_mode="browser", storage_root=tmp_path)
+    service = _MixedDiscoveryService(settings, page=_Page(), storage=DocumentStorage(tmp_path))
+
+    default_res = await service.find_resources(course_id=7101)
+    assert [item["activity_id"] for item in default_res["resources"]] == [1]
+
+    none_res = await service.find_resources(course_id=7101, activity_type=None)
+    assert [item["activity_id"] for item in none_res["resources"]] == [1, 2, 3, 4]
+
+    empty_res = await service.find_resources(course_id=7101, activity_type="")
+    assert [item["activity_id"] for item in empty_res["resources"]] == [1, 2, 3, 4]
+
+    all_res = await service.find_resources(course_id=7101, activity_type="all")
+    assert [item["activity_id"] for item in all_res["resources"]] == [1, 2, 3, 4]
+
+    folder_res = await service.find_resources(course_id=7101, activity_type="folder")
+    assert [item["activity_id"] for item in folder_res["resources"]] == [2]
+
+    server = build_mcp_server(settings=settings, browser_deadlines=service)
+    async with create_connected_server_and_client_session(server) as session:
+        await session.initialize()
+        tool_result = await session.call_tool("find_resources", {"course_id": 7101, "activity_type": None})
+    assert tool_result.isError is False, tool_result.content
+    payload = tool_result.structuredContent["result"] if "result" in tool_result.structuredContent else tool_result.structuredContent
+    assert [item["activity_type"] for item in payload["resources"]] == ["resource", "folder", "url", "quiz"]

@@ -1,6 +1,6 @@
 # uit-mcp
 
-MCP server cho [Courses UIT](https://courses.uit.edu.vn), giúp Codex đọc tài liệu, deadline, điểm và quiz đã công bố bằng chính phiên đăng nhập của bạn.
+MCP server cho [Courses UIT](https://courses.uit.edu.vn), giúp Codex, **Antigravity** và các MCP client chuẩn stdio khác đọc tài liệu, deadline, điểm và quiz đã công bố bằng chính phiên đăng nhập của bạn.
 
 **Dự án không chính thức**, không thuộc UIT hay Moodle. Chỉ dùng với tài khoản và quyền truy cập của bạn; tuân thủ quy định của UIT và từng môn học.
 
@@ -50,6 +50,10 @@ Sau khi cài, mở một phiên Codex mới ở bất kỳ thư mục nào và h
 Trong lần cài đặt tương tác, `./setup.sh` hoặc `setup.ps1` sẽ hỏi riêng liệu bạn có muốn bật tự đăng nhập lại sau khi phiên hết hạn hay không. Chọn Yes để lưu thông tin trong keyring cục bộ của hệ điều hành; mặc định là No. `--yes` không bật lưu thông tin. Xem [hướng dẫn xác thực](docs/AUTHENTICATION.md) để biết cách xác nhận miền SSO, kiểm tra trạng thái và xóa thông tin đã lưu.
 
 Không cần sửa `config.toml`, kích hoạt `.venv`, hay cài từng gói Python.
+
+### Dùng với Antigravity
+
+Ngoài Codex, `uit-mcp` cũng hoạt động tốt với **Antigravity** (và mọi MCP client chuẩn stdio). Sau khi chạy bộ cài và đăng nhập một lần, thêm MCP server `uit-courses` vào cấu hình của Antigravity với lệnh `uv run --no-sync --directory <đường-dẫn-uit-mcp> uit-mcp-server` và biến môi trường `UIT_MCP_BACKEND=browser`.
 
 ## Quyền hạn của agent
 

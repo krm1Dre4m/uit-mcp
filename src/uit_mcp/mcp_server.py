@@ -248,7 +248,7 @@ def build_mcp_server(
                     ]
                     sections.append({**item, "activity_count": len(activities), "activities": activities})
                 return _jsonable({**result, "sections": sections})
-            @server.tool(name="find_resources", description="Find courses activities or documents by name, course, section, and activity type.", annotations=READ_ONLY_ANNOTATIONS)
+            @server.tool(name="find_resources", description="Find course activities or documents by name, course, section, and activity type. Defaults to 'resource'; pass null or 'all' to include all activity types.", annotations=READ_ONLY_ANNOTATIONS)
             async def find_resources(
                 query: str | None = None,
                 course_id: int | None = None,

@@ -927,7 +927,7 @@ class BrowserDeadlineService:
                 const activities = [];
                 for (const item of activityItems) {
                     const idAttr = (item.getAttribute('data-id') || item.id || '').replace(/^module-/, '');
-                    const link = item.querySelector('.activity-item a[href], .activity-item[href], a[href]');
+                    const link = item.querySelector('.activity-item a.aalink[href], .activity-item a[href*="/mod/"], .activity-item a[href], .activity-item[href], a[href]');
                     const href = link ? (link.href || link.getAttribute('href') || '') : '';
                     const nameAttr = (item.querySelector('.activity-item')?.getAttribute('data-activityname') || link?.getAttribute('data-activityname') || '').trim();
                     const name = nameAttr || ((link?.innerText || '').trim());
@@ -938,7 +938,7 @@ class BrowserDeadlineService:
                         const pathMatch = /\/mod\/([^/]+)\//.exec(href);
                         modType = pathMatch ? pathMatch[1] : '';
                     }
-                    const urlKey = href.split('#')[0];
+                    const urlKey = href.split('#')[0] || (idAttr ? 'id:' + idAttr : '');
                     if (seen.has(urlKey) || (!name && !href)) continue;
                     seen.add(urlKey);
                     activities.push({
@@ -1009,6 +1009,9 @@ class BrowserDeadlineService:
                             warnings.append(f"activity '{activity_name}' has an invalid URL")
                     if not module_type:
                         warnings.append(f"activity '{activity_name}' has an unknown module type")
+                    if module_type == "folder" and isinstance(cmid, int) and not isinstance(cmid, bool) and cmid > 0:
+                        if not url or urlsplit(url).path != "/mod/folder/view.php":
+                            url = f"{self.settings.base_url.rstrip('/')}/mod/folder/view.php?id={cmid}"
                     activity_type = classify_activity(module_type).value if module_type else ActivityType.OTHER.value
                     activities.append({
                         "id": cmid,
@@ -1276,7 +1279,7 @@ class BrowserDeadlineService:
         limit = min(limit, _MAX_RESOURCE_RESULTS)
         needle = query.casefold().strip() if isinstance(query, str) else ""
         section_needle = str(section).casefold().strip() if section is not None else ""
-        type_filter = activity_type.casefold().strip() if isinstance(activity_type, str) and activity_type.strip() else "resource"
+        type_filter = activity_type.casefold().strip() if isinstance(activity_type, str) and activity_type.strip() else "all"
         courses = [Course(id=course_id, full_name=f"course-{course_id}", short_name=f"course-{course_id}")] if course_id is not None else await self.courses()
         resources: list[dict[str, object]] = []
         warnings: list[str] = []
