@@ -2,8 +2,6 @@
   <img src="assets/banner.png" alt="uit-mcp — Courses UIT MCP Server" width="100%" />
 </p>
 
-# uit-mcp
-
 MCP server cho [Courses UIT](https://courses.uit.edu.vn), giúp Codex, **Antigravity** và các MCP client chuẩn stdio khác đọc tài liệu, deadline, điểm và quiz đã công bố bằng chính phiên đăng nhập của bạn.
 
 **Dự án không chính thức**, không thuộc UIT hay Moodle. Chỉ dùng với tài khoản và quyền truy cập của bạn; tuân thủ quy định của UIT và từng môn học.
