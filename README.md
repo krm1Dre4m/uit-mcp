@@ -12,6 +12,18 @@
 
 Chỉ cần **Git** và mạng *(không cần cài sẵn Python, `uv`, hay Codex)*.
 
+### Cách 1: Để AI tự cài (nhanh nhất)
+
+Copy và gửi prompt này cho **Codex, Antigravity, Claude Code, Cursor, VS Code** hoặc **Gemini CLI**:
+
+```text
+Clone https://github.com/krm1Dre4m/uit-mcp.git, run .\setup.ps1 (Windows) or ./setup.sh (Linux), and register the uit-courses MCP server in the AI app you are running in. When it reaches UIT login, open the browser so I can sign in myself — never ask for my password in chat.
+```
+
+*ChatGPT Desktop không có terminal cục bộ nên dùng Cách 2 bên dưới.*
+
+### Cách 2: Tự cài bằng tay
+
 **Windows (PowerShell)**
 
 ```powershell
