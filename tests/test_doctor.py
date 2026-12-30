@@ -67,3 +67,14 @@ def test_doctor_can_allow_a_missing_login_for_skip_login_setup(tmp_path: Path, m
     auth = next(item for item in checks if item["name"] == "authentication-state")
     assert auth["ok"] is True
     assert "run uit-mcp-login" in auth["detail"]
+
+
+def test_doctor_can_skip_codex_check_for_other_mcp_clients(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(doctor, "_registered_codex", lambda root: (False, "codex CLI is unavailable"))
+    monkeypatch.setattr(doctor, "_playwright_ready", lambda: True)
+    checks = doctor.run_doctor(
+        _settings(tmp_path), project_root=Path(__file__).parents[1], require_codex=False
+    )
+    registration = next(item for item in checks if item["name"] == "codex-registration")
+    assert registration["ok"] is True
+    assert "skipped" in registration["detail"]

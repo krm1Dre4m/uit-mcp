@@ -575,12 +575,52 @@ def login_if_needed(*, assume_yes: bool, dry_run: bool = False, save_credentials
     return "connected"
 
 
-def register_codex(*, uv: Path, codex: Path, assume_yes: bool, dry_run: bool = False) -> None:
+def mcp_client_config_snippet(uv: Path) -> str:
+    """Return a ready-to-paste MCP stdio config JSON snippet using resolved paths."""
+    config = {
+        "mcpServers": {
+            SERVER_NAME: {
+                "command": str(Path(uv).resolve()),
+                "args": [
+                    "run",
+                    "--directory",
+                    str(PROJECT_ROOT.resolve()),
+                    "--no-sync",
+                    "uit-mcp-server",
+                ],
+                "env": {
+                    "UIT_MCP_BACKEND": "browser",
+                },
+            }
+        }
+    }
+    return json.dumps(config, indent=2, ensure_ascii=False)
+
+
+def print_manual_client_guide(uv: Path) -> None:
+    """Print beginner-friendly one-time connection steps for non-Codex AI apps."""
+    print("\nOne quick step left: connect uit-courses to your AI app (you only do this once).")
+    print("  1. Open your AI app (Antigravity, ChatGPT Desktop, Claude Code, Cursor, VS Code, Gemini CLI, etc.).")
+    print("  2. Open its Settings -> MCP / Tools / Connectors -> open the MCP JSON config file")
+    print("     (or choose 'Add custom MCP server').")
+    print("  3. Paste the block below (keep any other servers already inside \"mcpServers\"):")
+    print()
+    print(mcp_client_config_snippet(uv))
+    print()
+    print("  4. Fully restart your AI app, start a new chat, and ask: \"Which deadlines do I have this week?\"")
+
+
+def register_codex(*, uv: Path, codex: Path, assume_yes: bool, dry_run: bool = False) -> bool:
     """Replace only the uit-courses MCP entry, preserving every other Codex setting."""
-    if not ask_yes_no(f"Register '{SERVER_NAME}' with Codex now?", assume_yes=assume_yes):
-        raise SetupError("Codex registration was skipped. Run setup again when ready.")
+    prompt = (
+        f"Connect '{SERVER_NAME}' to Codex CLI automatically? "
+        "(Answer No if you use Antigravity, ChatGPT Desktop, Cursor, Claude Code, etc.)"
+    )
+    if not ask_yes_no(prompt, assume_yes=assume_yes):
+        print("Skipping Codex registration. We will print a ready-to-paste config for your AI app instead.")
+        return False
     if dry_run:
-        return
+        return True
     current = _run([codex, "mcp", "get", SERVER_NAME, "--json"])
     if current.returncode == 0:
         try:
@@ -596,7 +636,7 @@ def register_codex(*, uv: Path, codex: Path, assume_yes: bool, dry_run: bool = F
             and (transport.get("env") or {}).get("UIT_MCP_BACKEND") == "browser"
         ):
             print(f"Codex MCP server '{SERVER_NAME}' is already registered with absolute paths.")
-            return
+            return True
     added = _run(
         [
             codex, "mcp", "add", SERVER_NAME,
@@ -608,9 +648,16 @@ def register_codex(*, uv: Path, codex: Path, assume_yes: bool, dry_run: bool = F
         detail = added.stderr or added.stdout
         raise SetupError(f"Codex MCP registration failed:\n{detail}")
     print(f"Registered '{SERVER_NAME}' with Codex using {uv}.")
+    return True
 
 
-def verify_installation(*, uv: Path, codex: Path, dry_run: bool = False, require_authentication: bool = True) -> None:
+def verify_installation(
+    *,
+    uv: Path,
+    codex: Path | None = None,
+    dry_run: bool = False,
+    require_authentication: bool = True,
+) -> None:
     if dry_run:
         print("Dry run complete; no files were changed.")
         return
@@ -618,6 +665,8 @@ def verify_installation(*, uv: Path, codex: Path, dry_run: bool = False, require
     doctor_args = ["run", "--directory", PROJECT_ROOT, "--no-sync", "uit-mcp-doctor"]
     if not require_authentication:
         doctor_args.append("--skip-login")
+    if codex is None:
+        doctor_args.append("--skip-codex")
     probe = _run(
         [uv, *doctor_args],
         env=_project_environment(uv, offline=True),
@@ -625,23 +674,31 @@ def verify_installation(*, uv: Path, codex: Path, dry_run: bool = False, require
     if probe.returncode != 0:
         detail = probe.stderr or probe.stdout
         raise SetupError(f"Installation diagnostics failed:\n{detail}")
-    registered = _run([codex, "mcp", "get", SERVER_NAME, "--json"])
-    if registered.returncode != 0:
-        raise SetupError(f"Codex can no longer read the '{SERVER_NAME}' registration.")
-    try:
-        transport = json.loads(registered.stdout).get("transport", {})
-    except ValueError:
-        transport = {}
-    if transport.get("args") != [
-        "run", "--directory", str(PROJECT_ROOT.resolve()), "--no-sync", "uit-mcp-server",
-    ]:
-        raise SetupError("The Codex registration does not point at this repository. Run setup again.")
+    if codex is not None:
+        registered = _run([codex, "mcp", "get", SERVER_NAME, "--json"])
+        if registered.returncode != 0:
+            raise SetupError(f"Codex can no longer read the '{SERVER_NAME}' registration.")
+        try:
+            transport = json.loads(registered.stdout).get("transport", {})
+        except ValueError:
+            transport = {}
+        if transport.get("args") != [
+            "run", "--directory", str(PROJECT_ROOT.resolve()), "--no-sync", "uit-mcp-server",
+        ]:
+            raise SetupError("The Codex registration does not point at this repository. Run setup again.")
+        print("\nInstallation is ready.")
+        print(f"  Project: {PROJECT_ROOT}")
+        print(f"  uv:      {uv}")
+        print(f"  Python:  {venv_python()}")
+        print(f"  Codex:   {codex} (MCP server '{SERVER_NAME}')")
+        print("Start a new Codex session and ask: \"Which deadlines do I have this week?\"")
+        print("Using another AI app too? Run setup with --no-codex anytime to print the copy-paste JSON config.")
+        return
     print("\nInstallation is ready.")
     print(f"  Project: {PROJECT_ROOT}")
     print(f"  uv:      {uv}")
     print(f"  Python:  {venv_python()}")
-    print(f"  Codex:   {codex} (MCP server '{SERVER_NAME}')")
-    print("Start a new Codex session and ask: \"Which deadlines do I have this week?\"")
+    print_manual_client_guide(uv)
 
 
 def ensure_project_guidance(*, assume_yes: bool = False) -> None:
@@ -696,11 +753,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         uv = install_uv(assume_yes=args.yes, dry_run=args.dry_run)
         print(f"Using uv: {uv}")
         codex = find_codex()
-        if codex is None:
-            raise SetupError(
-                "Codex was not found on PATH. Install Codex from "
-                f"{CODEX_INSTALL_URL}, open a new terminal, and rerun setup."
+        if codex is None and not args.no_codex:
+            print(
+                "Codex CLI was not found — that's completely fine if you use another AI app "
+                "(Antigravity, ChatGPT Desktop, Claude Code, Cursor, VS Code, Gemini CLI, etc.)."
             )
+            print("Setup will finish installing everything and print a ready-to-paste config at the end.")
         sync_environment(uv, dry_run=args.dry_run)
         install_playwright(uv=uv, assume_yes=args.yes, dry_run=args.dry_run)
         if args.skip_login:
@@ -711,12 +769,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print("Optional: save your credentials in the local OS keyring for automatic re-login after session expiry.")
                 save_credentials = ask_yes_no("Save credentials in the local OS keyring?", assume_yes=False)
             login_if_needed(assume_yes=args.yes, dry_run=args.dry_run, save_credentials=save_credentials)
+        registered_codex: Path | None = None
         if args.no_codex:
             print("Skipping Codex registration by request.")
-        else:
-            ensure_project_guidance(assume_yes=args.yes)
-            register_codex(uv=uv, codex=codex, assume_yes=args.yes, dry_run=args.dry_run)
-        verify_installation(uv=uv, codex=codex, dry_run=args.dry_run, require_authentication=not args.skip_login)
+        elif codex is not None:
+            if register_codex(uv=uv, codex=codex, assume_yes=args.yes, dry_run=args.dry_run):
+                ensure_project_guidance(assume_yes=args.yes)
+                registered_codex = codex
+        verify_installation(uv=uv, codex=registered_codex, dry_run=args.dry_run, require_authentication=not args.skip_login)
     except SetupError as error:
         print(f"\nSetup failed: {error}", file=sys.stderr)
         return 1

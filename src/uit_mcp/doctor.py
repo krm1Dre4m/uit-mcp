@@ -44,6 +44,7 @@ def run_doctor(
     *,
     project_root: Path | None = None,
     require_authentication: bool = True,
+    require_codex: bool = True,
 ) -> list[dict[str, Any]]:
     settings = settings or Settings.from_env()
     project_root = (project_root or Path(__file__).resolve().parents[2]).resolve()
@@ -67,7 +68,10 @@ def run_doctor(
         checks.append(_check("authentication-permissions", mode & 0o077 == 0, oct(mode)))
     checks.append(_check("playwright", _playwright_ready(), "Chromium executable available"))
     ok, detail = _registered_codex(project_root)
-    checks.append(_check("codex-registration", ok, detail))
+    if not ok and not require_codex:
+        checks.append(_check("codex-registration", True, "skipped (not required when using another AI app)"))
+    else:
+        checks.append(_check("codex-registration", ok, detail))
     return checks
 
 
@@ -101,8 +105,9 @@ def _playwright_ready() -> bool:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify uit-mcp configuration without printing secrets.")
     parser.add_argument("--skip-login", action="store_true", help="Allow a missing authentication state")
+    parser.add_argument("--skip-codex", action="store_true", help="Allow a missing Codex CLI registration (for other AI apps)")
     args = parser.parse_args()
-    checks = run_doctor(require_authentication=not args.skip_login)
+    checks = run_doctor(require_authentication=not args.skip_login, require_codex=not args.skip_codex)
     for item in checks:
         print(json.dumps({"name": item["name"], "ok": item["ok"], "detail": item["detail"]}, ensure_ascii=False))
     return 0 if all(item["ok"] for item in checks) else 1

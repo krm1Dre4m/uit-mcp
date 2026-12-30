@@ -8,7 +8,7 @@ MCP server cho [Courses UIT](https://courses.uit.edu.vn), giúp Codex, Antigravi
 
 ## Cài đặt
 
-Yêu cầu: Git, Codex CLI và kết nối mạng. Python và uv **không cần cài trước** — bộ cài sẽ hỏi trước khi cài.
+Yêu cầu: Git và kết nối mạng. Bạn **không cần** cài sẵn Python, `uv`, hay Codex CLI — bộ cài sẽ tự hướng dẫn từng bước. Nếu bạn dùng app AI khác (Antigravity, ChatGPT Desktop, Claude Code, Cursor, VS Code, Gemini CLI...), bộ cài vẫn chạy bình thường và in sẵn đoạn cấu hình để bạn chỉ việc dán vào app.
 
 ### Linux
 
@@ -31,7 +31,7 @@ Bộ cài sẽ:
 - phát hiện `uv` trong `PATH` và các thư mục cài đặt cá nhân, và chỉ cài khi bạn đồng ý;
 - dùng `.python-version`, `pyproject.toml` và `uv.lock` để tạo `.venv` và cài dependency;
 - cài Playwright Chromium, kiểm tra thư viện hệ thống và hỏi trước khi cài gói còn thiếu;
-- đăng ký MCP server `uit-courses` bằng đường dẫn tuyệt đối qua Codex CLI, không sửa các server khác;
+- nếu máy có Codex CLI, tự động kết nối `uit-courses` (không đụng các server khác); nếu không dùng Codex, in sẵn đoạn JSON cấu hình đã điền đúng đường dẫn để bạn dán vào app AI mình đang dùng;
 - mở cửa sổ đăng nhập UIT nếu chưa có phiên hợp lệ;
 - kiểm tra lại toàn bộ cài đặt và in lỗi có thể xử lý được.
 
@@ -43,6 +43,8 @@ Kiểm tra nhanh, không mở trình duyệt:
 uv run --no-sync uit-mcp-doctor
 ```
 
+*(Thêm `--skip-codex` nếu bạn không dùng Codex CLI.)*
+
 Sau khi cài, mở một phiên Codex mới ở bất kỳ thư mục nào và hỏi:
 
 - "Tuần này mình có deadline nào?"
@@ -53,13 +55,22 @@ Trong lần cài đặt tương tác, `./setup.sh` hoặc `setup.ps1` sẽ hỏi
 
 Không cần sửa `config.toml`, kích hoạt `.venv`, hay cài từng gói Python.
 
-### Các MCP client được hỗ trợ
+### Kết nối với app AI của bạn
 
-- **Cài tự động:** Codex CLI (`./setup.sh` / `.\setup.ps1`)
+*Làm bước này một lần duy nhất để app AI biết cách mở `uit-mcp` trên máy của bạn.*
+
+- **Nếu bạn dùng Codex CLI:** bộ cài đã tự kết nối sẵn — chỉ cần mở một phiên Codex mới và bắt đầu hỏi.
+- **Nếu bạn dùng app AI khác** (Antigravity, ChatGPT Desktop, Claude Code, Cursor, VS Code, Gemini CLI...):
+  1. Chạy `./setup.sh` (Linux) hoặc `.\setup.ps1` (Windows) như trên. Cuối quá trình, cửa sổ dòng lệnh sẽ in sẵn một đoạn cấu hình dạng `mcpServers` đã điền đúng đường dẫn trên máy bạn *(nếu máy có sẵn Codex, thêm `--no-codex` hoặc trả lời No khi bộ cài hỏi)*.
+  2. Mở app AI của bạn → vào mục cài đặt **MCP / Tools / Connectors** → mở phần chỉnh sửa cấu hình MCP.
+  3. Dán đoạn cấu hình vừa được in ra và lưu lại *(giữ nguyên các server khác nếu trong file đã có sẵn)*.
+  4. Tắt hẳn rồi mở lại app AI, tạo cuộc trò chuyện mới và thử hỏi: *"Tuần này mình có deadline nào?"*
+
+Tình trạng hỗ trợ:
+
+- **Cài tự động:** Codex CLI
 - **Đã kiểm thử thực tế:** Codex, Antigravity, ChatGPT (bản Desktop; bản web chưa kiểm thử)
-- **Cấu hình MCP stdio thủ công:** Claude Code, Claude Desktop, Cursor, VS Code (Copilot / Cline / Roo Code), Windsurf, Gemini CLI, Zed, OpenCode
-
-Sau khi chạy bộ cài và đăng nhập một lần, thêm MCP server `uit-courses` vào cấu hình của client với lệnh `uv run --no-sync --directory <đường-dẫn-uit-mcp> uit-mcp-server` và biến môi trường `UIT_MCP_BACKEND=browser`.
+- **Tương thích qua MCP stdio:** Claude Code, Claude Desktop, Cursor, VS Code (Copilot / Cline / Roo Code), Windsurf, Gemini CLI, Zed, OpenCode
 
 ## Quyền hạn của agent
 

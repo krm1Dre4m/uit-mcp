@@ -367,3 +367,73 @@ def test_windows_retry_command_embeds_quoted_absolute_command() -> None:
         r'& "C:\Users\Student Name\.local\bin\uv.exe" run --directory '
         r'"C:\UIT Course Files\uit-mcp" --no-sync playwright install chromium'
     )
+
+
+def test_mcp_client_config_snippet_contains_valid_json_and_resolved_paths(tmp_path: Path) -> None:
+    uv = tmp_path / "uv"
+    snippet = setup.mcp_client_config_snippet(uv)
+    parsed = json.loads(snippet)
+    entry = parsed["mcpServers"]["uit-courses"]
+    assert entry["command"] == str(uv.resolve())
+    assert entry["args"] == [
+        "run",
+        "--directory",
+        str(setup.PROJECT_ROOT.resolve()),
+        "--no-sync",
+        "uit-mcp-server",
+    ]
+    assert entry["env"] == {"UIT_MCP_BACKEND": "browser"}
+
+
+def test_setup_completes_without_codex_and_prints_beginner_guide(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    uv = tmp_path / "uv"
+    calls: list[list[object]] = []
+    monkeypatch.setattr(setup, "find_codex", lambda: None)
+    monkeypatch.setattr(setup, "install_uv", lambda **_: uv)
+    monkeypatch.setattr(setup, "sync_environment", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(setup, "install_playwright", lambda **_kwargs: None)
+    monkeypatch.setattr(setup, "verify_venv", lambda: tmp_path / "python")
+    monkeypatch.setattr(setup, "_project_environment", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(
+        setup,
+        "_run",
+        lambda args, **_kwargs: calls.append(list(args)) or setup.CommandResult(0, "", ""),
+    )
+
+    assert setup.main(["--yes", "--skip-login"]) == 0
+
+    out = capsys.readouterr().out
+    assert any("--skip-codex" in call for call in calls)
+    assert '"mcpServers"' in out
+    assert '"uit-courses"' in out
+    assert "Open your AI app" in out
+    assert "restart" in out.casefold()
+
+
+def test_setup_declining_codex_falls_back_to_manual_guide_without_failing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    uv = tmp_path / "uv"
+    guidance_called: list[bool] = []
+    monkeypatch.setattr(setup, "find_codex", lambda: Path("/fake/codex"))
+    monkeypatch.setattr(setup, "install_uv", lambda **_: uv)
+    monkeypatch.setattr(setup, "sync_environment", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(setup, "install_playwright", lambda **_kwargs: None)
+    monkeypatch.setattr(setup, "verify_venv", lambda: tmp_path / "python")
+    monkeypatch.setattr(setup, "_project_environment", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(setup, "ask_yes_no", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(setup, "ensure_project_guidance", lambda **_kwargs: guidance_called.append(True))
+    monkeypatch.setattr(setup, "_run", lambda *_args, **_kwargs: setup.CommandResult(0, "", ""))
+
+    assert setup.main(["--skip-login"]) == 0
+
+    out = capsys.readouterr().out
+    assert guidance_called == []
+    assert '"mcpServers"' in out
+    assert '"uit-courses"' in out
