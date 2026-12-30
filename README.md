@@ -2,7 +2,7 @@
   <img src="assets/banner.png" alt="uit-mcp — Courses UIT MCP Server" width="100%" />
 </p>
 
-MCP server cho [Courses UIT](https://courses.uit.edu.vn), giúp Codex, **Antigravity** và các MCP client chuẩn stdio khác đọc tài liệu, deadline, điểm và quiz đã công bố bằng chính phiên đăng nhập của bạn.
+MCP server cho [Courses UIT](https://courses.uit.edu.vn), giúp Codex, **Antigravity**, **ChatGPT Desktop** và các MCP client chuẩn stdio khác đọc tài liệu, deadline, điểm và quiz đã công bố bằng chính phiên đăng nhập của bạn.
 
 **Dự án không chính thức**, không thuộc UIT hay Moodle. Chỉ dùng với tài khoản và quyền truy cập của bạn; tuân thủ quy định của UIT và từng môn học.
 
@@ -56,7 +56,7 @@ Không cần sửa `config.toml`, kích hoạt `.venv`, hay cài từng gói Pyt
 ### Các MCP client được hỗ trợ
 
 - **Cài tự động:** Codex CLI (`./setup.sh` / `.\setup.ps1`)
-- **Đã kiểm thử thực tế:** Codex, Antigravity
+- **Đã kiểm thử thực tế:** Codex, Antigravity, ChatGPT (bản Desktop; bản web chưa kiểm thử)
 - **Cấu hình MCP stdio thủ công:** Claude Code, Claude Desktop, Cursor, VS Code (Copilot / Cline / Roo Code), Windsurf, Gemini CLI, Zed, OpenCode
 
 Sau khi chạy bộ cài và đăng nhập một lần, thêm MCP server `uit-courses` vào cấu hình của client với lệnh `uv run --no-sync --directory <đường-dẫn-uit-mcp> uit-mcp-server` và biến môi trường `UIT_MCP_BACKEND=browser`.
