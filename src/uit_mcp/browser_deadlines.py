@@ -111,7 +111,7 @@ def _reauthenticate_command() -> str:
         candidate = scripts_dir / name
         if candidate.is_file():
             return str(candidate)
-    return "uit-mcp-login"
+    return f"{sys.executable} -m uit_mcp.auth"
 
 
 class BrowserSessionExpiredError(AuthenticationError, BrowserDeadlineError):

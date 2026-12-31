@@ -603,6 +603,101 @@ def test_auth_main_enables_wait_for_non_tty_and_wait_flag(tmp_path: Path, monkey
     assert calls[-1]["wait_for_login"] is True
 
 
+def test_save_interactive_auth_state_wait_mode_pumps_playwright_event_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "state.json"
+    storage: list[str] = []
+
+    class _EventLoopPage:
+        def __init__(self) -> None:
+            self.url = "https://courses.example.test/login/index.php"
+            self.wait_calls: list[int] = []
+            self.body_timeouts: list[int | None] = []
+
+        def goto(self, url: str, **_: object) -> None:
+            self.url = url
+
+        def is_closed(self) -> bool:
+            return False
+
+        def wait_for_timeout(self, ms: int) -> None:
+            self.wait_calls.append(ms)
+            if len(self.wait_calls) >= 2:
+                self.url = "https://courses.example.test/my/"
+
+        def locator(self, selector: str) -> SimpleNamespace:
+            if selector == "body":
+                def get_attr(_name: str, timeout: int | None = None) -> str:
+                    self.body_timeouts.append(timeout)
+                    return "notloggedin" if "/login/" in self.url else ""
+                return SimpleNamespace(get_attribute=get_attr)
+            return SimpleNamespace(count=lambda: 1 if "/login/" not in self.url else 0)
+
+    page = _EventLoopPage()
+    context = _SyncContext(page, storage)
+    monkeypatch.setattr(auth_module, "sync_playwright", lambda: _SyncPlaywright(context))
+    saved = auth_module.save_interactive_auth_state(
+        Settings(base_url="https://courses.example.test", auth_state_path=path),
+        wait_for_login=True,
+        wait_timeout_seconds=5.0,
+        poll_interval_seconds=0.05,
+    )
+    assert saved == path
+    assert path.read_text(encoding="utf-8") == "{}"
+    assert storage
+    assert len(page.wait_calls) == 2
+    assert 1000 in page.body_timeouts
+
+
+def test_save_interactive_auth_state_wait_mode_detects_second_tab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "state.json"
+    storage: list[str] = []
+
+    class _Tab:
+        def __init__(self, url: str) -> None:
+            self.url = url
+            self.goto_urls: list[str] = []
+
+        def goto(self, url: str, **_: object) -> None:
+            self.goto_urls.append(url)
+            self.url = url
+
+        def is_closed(self) -> bool:
+            return False
+
+        def wait_for_timeout(self, _ms: int) -> None:
+            pass
+
+        def locator(self, selector: str) -> SimpleNamespace:
+            if selector == "body":
+                return SimpleNamespace(get_attribute=lambda _name, timeout=None: "notloggedin" if "/login/" in self.url else "")
+            return SimpleNamespace(count=lambda: 1 if "/login/" not in self.url else 0)
+
+    login_tab = _Tab("https://courses.example.test/login/index.php")
+    sso_tab = _Tab("https://courses.example.test/my/")
+
+    class _MultiTabContext:
+        def __init__(self) -> None:
+            self.pages = [login_tab, sso_tab]
+
+        def new_page(self) -> _Tab:
+            return login_tab
+
+        def storage_state(self, *, path: str) -> None:
+            storage.append(path)
+            Path(path).write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(auth_module, "sync_playwright", lambda: _SyncPlaywright(_MultiTabContext()))
+    saved = auth_module.save_interactive_auth_state(
+        Settings(base_url="https://courses.example.test", auth_state_path=path),
+        wait_for_login=True,
+        wait_timeout_seconds=2.0,
+        poll_interval_seconds=0.05,
+    )
+    assert saved == path
+    assert sso_tab.goto_urls == ["https://courses.example.test/my/"]
+    assert storage
+
+
 @pytest.mark.asyncio
 async def test_auth_state_exposes_reauthenticate_command_and_server_instructions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _install_browser(monkeypatch, _FakePage())
@@ -610,7 +705,7 @@ async def test_auth_state_exposes_reauthenticate_command_and_server_instructions
     service = BrowserDeadlineService(settings)
     state = await service.authentication_state()
     assert isinstance(state["reauthenticate_command"], str)
-    assert "uit-mcp-login" in state["reauthenticate_command"]
+    assert "uit-mcp-login" in state["reauthenticate_command"] or "-m uit_mcp.auth" in state["reauthenticate_command"]
     server = build_mcp_server(settings=settings, browser_deadlines=service)
     assert "reauthenticate_command" in server.instructions
     assert "uit-mcp-login --wait" in server.instructions

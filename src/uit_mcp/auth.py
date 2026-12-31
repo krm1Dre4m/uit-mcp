@@ -82,7 +82,11 @@ def _sync_page_is_authenticated(page, base_url: str) -> bool:
     if parsed.netloc != base.netloc or "/login/" in parsed.path:
         return False
     try:
-        body_class = page.locator("body").get_attribute("class") or ""
+        body_locator = page.locator("body")
+        try:
+            body_class = body_locator.get_attribute("class", timeout=1000) or ""
+        except TypeError:
+            body_class = body_locator.get_attribute("class") or ""
     except Exception:
         return False
     if "notloggedin" in body_class:
@@ -103,17 +107,34 @@ def _wait_for_browser_login(
     *,
     timeout_seconds: float,
     poll_interval_seconds: float,
-) -> None:
+    context=None,
+):
     deadline = time.monotonic() + max(0.0, timeout_seconds)
     while True:
-        is_closed = getattr(page, "is_closed", None)
-        if callable(is_closed) and is_closed():
+        raw_pages = getattr(context, "pages", None) if context is not None else None
+        candidates = list(raw_pages) if isinstance(raw_pages, (list, tuple)) else [page]
+        open_pages = [
+            candidate for candidate in candidates
+            if not (callable(getattr(candidate, "is_closed", None)) and candidate.is_closed())
+        ]
+        if not open_pages:
             raise RuntimeError("Browser login window was closed before authentication completed.")
-        if _sync_page_is_authenticated(page, base_url):
-            return
-        if time.monotonic() >= deadline:
+        for candidate in open_pages:
+            if _sync_page_is_authenticated(candidate, base_url):
+                return candidate
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise RuntimeError("Timed out waiting for Moodle login to complete.")
-        time.sleep(poll_interval_seconds)
+        wait_seconds = min(max(0.0, poll_interval_seconds), remaining)
+        active = open_pages[0]
+        wait_for_timeout = getattr(active, "wait_for_timeout", None)
+        if callable(wait_for_timeout):
+            try:
+                wait_for_timeout(max(50, int(wait_seconds * 1000)))
+            except Exception:
+                pass
+        else:
+            time.sleep(wait_seconds)
 
 
 def save_interactive_auth_state(settings: Settings, *, save_credentials: bool = False,
@@ -140,12 +161,14 @@ def save_interactive_auth_state(settings: Settings, *, save_credentials: bool = 
                 page.goto(f"{settings.base_url}/login/index.php", wait_until="domcontentloaded")
                 if wait_for_login:
                     print("Complete UIT SSO and any MFA in the browser window. Waiting for login to finish...", flush=True)
-                    _wait_for_browser_login(
+                    page = _wait_for_browser_login(
                         page,
                         settings.base_url,
                         timeout_seconds=wait_timeout_seconds,
                         poll_interval_seconds=poll_interval_seconds,
+                        context=context,
                     )
+                    print("Moodle login detected. Saving authentication state...", flush=True)
                 else:
                     print("Complete UIT SSO and any MFA in the browser window.")
                     input("After completing UIT SSO/MFA, press Enter here to verify the session... ")
@@ -229,3 +252,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.save_credentials:
         print("Credential reauthentication is enabled in the local OS keyring.")
     return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
