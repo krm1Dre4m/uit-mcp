@@ -10,6 +10,8 @@ uv run --no-sync uit-mcp-login
 
 Đăng nhập bằng tài khoản UIT trong cửa sổ trình duyệt, hoàn tất SSO/MFA nếu có, rồi quay lại terminal và nhấn Enter.
 
+Nếu chạy qua AI agent hoặc môi trường không có TTY, dùng `uit-mcp-login --wait` (hoặc cứ gọi `uit-mcp-login`, lệnh sẽ tự chờ khi stdin không phải TTY) để trình duyệt tự xác nhận sau khi đăng nhập xong mà không cần nhấn Enter. Khi `get_auth_status` trả về `expired` hoặc `disconnected`, AI agent nên tự chạy `reauthenticate_command` để mở cửa sổ đăng nhập cho bạn.
+
 MCP lưu phiên đăng nhập trên máy. Các lần sử dụng sau chạy trình duyệt ẩn (headless), không cần nhập lại mật khẩu. Nếu phiên hết hạn, chạy lại lệnh đăng nhập. MCP tự đọc phiên mới ở lần gọi công cụ tiếp theo, không cần khởi động lại server.
 
 ### Tùy chọn lưu thông tin đăng nhập

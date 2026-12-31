@@ -105,6 +105,15 @@ class BrowserDeadlineError(MoodleClientError):
     """Base error for the browser-backed deadline adapter."""
 
 
+def _reauthenticate_command() -> str:
+    scripts_dir = Path(sys.executable).resolve().parent
+    for name in ("uit-mcp-login.exe", "uit-mcp-login"):
+        candidate = scripts_dir / name
+        if candidate.is_file():
+            return str(candidate)
+    return "uit-mcp-login"
+
+
 class BrowserSessionExpiredError(AuthenticationError, BrowserDeadlineError):
     pass
 
@@ -529,6 +538,7 @@ class BrowserDeadlineService:
                 "authenticated": state == "connected",
                 "message": message,
                 "reauthenticate_with": "uit-mcp-login",
+                "reauthenticate_command": _reauthenticate_command(),
             }
 
         async with self._lock:

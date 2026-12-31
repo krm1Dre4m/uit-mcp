@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import getpass
 import os
+import sys
+import time
 import uuid
 from pathlib import Path
 from typing import Callable, Sequence
@@ -71,8 +73,54 @@ def save_credentials_interactively(
     store.save(SavedCredentials(mssv, password, tuple(confirmed)))
 
 
+def _sync_page_is_authenticated(page, base_url: str) -> bool:
+    try:
+        parsed = urlsplit(getattr(page, "url", ""))
+        base = urlsplit(base_url)
+    except (TypeError, ValueError):
+        return False
+    if parsed.netloc != base.netloc or "/login/" in parsed.path:
+        return False
+    try:
+        body_class = page.locator("body").get_attribute("class") or ""
+    except Exception:
+        return False
+    if "notloggedin" in body_class:
+        return False
+    try:
+        logout = page.locator('a[href*="logout"], a[href*="/login/logout.php"]')
+        count = getattr(logout, "count", None)
+        if callable(count):
+            return bool(count())
+    except Exception:
+        return False
+    return True
+
+
+def _wait_for_browser_login(
+    page,
+    base_url: str,
+    *,
+    timeout_seconds: float,
+    poll_interval_seconds: float,
+) -> None:
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    while True:
+        is_closed = getattr(page, "is_closed", None)
+        if callable(is_closed) and is_closed():
+            raise RuntimeError("Browser login window was closed before authentication completed.")
+        if _sync_page_is_authenticated(page, base_url):
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Timed out waiting for Moodle login to complete.")
+        time.sleep(poll_interval_seconds)
+
+
 def save_interactive_auth_state(settings: Settings, *, save_credentials: bool = False,
-                                credential_store: KeyringCredentialStore | None = None) -> Path:
+                                credential_store: KeyringCredentialStore | None = None,
+                                wait_for_login: bool = False,
+                                wait_timeout_seconds: float = 300.0,
+                                poll_interval_seconds: float = 0.5) -> Path:
     settings.ensure_auth_state_parent()
     temporary = settings.auth_state_path.with_name(
         f".{settings.auth_state_path.name}.{uuid.uuid4().hex}.tmp"
@@ -90,8 +138,17 @@ def save_interactive_auth_state(settings: Settings, *, save_credentials: bool = 
                         observed_origins.add(base_origin)
                     page.on("framenavigated", lambda frame: _record_main_frame_origin(page, frame, observed_origins))
                 page.goto(f"{settings.base_url}/login/index.php", wait_until="domcontentloaded")
-                print("Complete UIT SSO and any MFA in the browser window.")
-                input("After completing UIT SSO/MFA, press Enter here to verify the session... ")
+                if wait_for_login:
+                    print("Complete UIT SSO and any MFA in the browser window. Waiting for login to finish...", flush=True)
+                    _wait_for_browser_login(
+                        page,
+                        settings.base_url,
+                        timeout_seconds=wait_timeout_seconds,
+                        poll_interval_seconds=poll_interval_seconds,
+                    )
+                else:
+                    print("Complete UIT SSO and any MFA in the browser window.")
+                    input("After completing UIT SSO/MFA, press Enter here to verify the session... ")
                 page.goto(f"{settings.base_url}/my/", wait_until="domcontentloaded")
                 if "/login/" in page.url or "notloggedin" in (page.locator("body").get_attribute("class") or ""):
                     raise RuntimeError("Authentication was not confirmed; no session state was saved.")
@@ -117,6 +174,17 @@ def save_interactive_auth_state(settings: Settings, *, save_credentials: bool = 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Authenticate to UIT Courses; credential storage is opt-in.")
     parser.add_argument("--auth-state", type=Path, default=None)
+    parser.add_argument(
+        "--wait",
+        action="store_true",
+        help="Wait automatically for Moodle login in the browser window without prompting for Enter; also enabled automatically when stdin is not a TTY",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=300.0,
+        help="Timeout in seconds when waiting for browser login",
+    )
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--save-credentials", action="store_true", help="After interactive login, opt in to local OS-keyring credential storage")
     actions.add_argument("--disable-saved-credentials", action="store_true", help="Delete stored reauthentication credentials")
@@ -141,8 +209,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     settings = Settings.from_env()
     if args.auth_state is not None:
         settings = settings.model_copy(update={"auth_state_path": args.auth_state})
+    is_tty = bool(getattr(sys.stdin, "isatty", lambda: False)())
+    if args.save_credentials and not is_tty:
+        print("Saved credential enrollment requires an interactive terminal (TTY).")
+        return 1
+    wait_for_login = args.wait or not is_tty
     try:
-        path = save_interactive_auth_state(settings, save_credentials=args.save_credentials, credential_store=store)
+        path = save_interactive_auth_state(
+            settings,
+            save_credentials=args.save_credentials,
+            credential_store=store,
+            wait_for_login=wait_for_login,
+            wait_timeout_seconds=args.timeout,
+        )
     except CredentialStoreUnavailableError as error:
         print(f"Saved credential enrollment failed: {error}")
         return 1

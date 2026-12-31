@@ -508,3 +508,109 @@ async def test_pre_action_reauth_failure_blocks_action(tmp_path: Path) -> None:
     with pytest.raises(browser_module.BrowserSessionExpiredError):
         await service.pre_action_session_check(page)
     assert not (tmp_path / "missing.json").exists()
+
+
+def test_save_interactive_auth_state_wait_mode_skips_input(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "state.json"
+    storage: list[str] = []
+
+    class _PollingPage:
+        def __init__(self) -> None:
+            self.goto_url: str | None = None
+            self.polls = 0
+
+        @property
+        def url(self) -> str:
+            if self.goto_url is not None:
+                return self.goto_url
+            return "https://courses.example.test/my/" if self.polls >= 2 else "https://courses.example.test/login/index.php"
+
+        def goto(self, url: str, **_: object) -> None:
+            self.goto_url = url if "/my/" in url else None
+
+        def is_closed(self) -> bool:
+            self.polls += 1
+            return False
+
+        def locator(self, selector: str) -> SimpleNamespace:
+            if selector == "body":
+                return SimpleNamespace(get_attribute=lambda _name: "notloggedin" if "/login/" in self.url else "")
+            return SimpleNamespace(count=lambda: 1 if "/login/" not in self.url else 0)
+
+    page = _PollingPage()
+    context = _SyncContext(page, storage)
+    monkeypatch.setattr(auth_module, "sync_playwright", lambda: _SyncPlaywright(context))
+    monkeypatch.setattr("builtins.input", lambda _prompt: (_ for _ in ()).throw(AssertionError("input must not be called")))
+    saved = auth_module.save_interactive_auth_state(
+        Settings(base_url="https://courses.example.test", auth_state_path=path),
+        wait_for_login=True,
+        wait_timeout_seconds=5.0,
+        poll_interval_seconds=0.0,
+    )
+    assert saved == path
+    assert path.read_text(encoding="utf-8") == "{}"
+    assert storage
+
+
+def test_save_interactive_auth_state_wait_mode_errors_on_close_and_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class _ClosedPage:
+        url = "https://courses.example.test/login/index.php"
+        def goto(self, url: str, **_: object) -> None: self.url = url
+        def is_closed(self) -> bool: return True
+        def locator(self, _selector: str) -> SimpleNamespace:
+            return SimpleNamespace(get_attribute=lambda _name: "notloggedin", count=lambda: 0)
+
+    monkeypatch.setattr(auth_module, "sync_playwright", lambda: _SyncPlaywright(_SyncContext(_ClosedPage(), [])))
+    with pytest.raises(RuntimeError, match="closed"):
+        auth_module.save_interactive_auth_state(
+            Settings(base_url="https://courses.example.test", auth_state_path=tmp_path / "closed.json"),
+            wait_for_login=True,
+            wait_timeout_seconds=1.0,
+            poll_interval_seconds=0.0,
+        )
+
+    class _StuckLoginPage:
+        url = "https://courses.example.test/login/index.php"
+        def goto(self, url: str, **_: object) -> None: self.url = url
+        def is_closed(self) -> bool: return False
+        def locator(self, _selector: str) -> SimpleNamespace:
+            return SimpleNamespace(get_attribute=lambda _name: "notloggedin", count=lambda: 0)
+
+    monkeypatch.setattr(auth_module, "sync_playwright", lambda: _SyncPlaywright(_SyncContext(_StuckLoginPage(), [])))
+    with pytest.raises(RuntimeError, match="Timed out"):
+        auth_module.save_interactive_auth_state(
+            Settings(base_url="https://courses.example.test", auth_state_path=tmp_path / "timeout.json"),
+            wait_for_login=True,
+            wait_timeout_seconds=0.02,
+            poll_interval_seconds=0.005,
+        )
+
+
+def test_auth_main_enables_wait_for_non_tty_and_wait_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict[str, object]] = []
+
+    def fake_save(settings, **kwargs):
+        calls.append({"path": settings.auth_state_path, **kwargs})
+        return settings.auth_state_path
+
+    monkeypatch.setattr(auth_module, "save_interactive_auth_state", fake_save)
+    monkeypatch.setattr(auth_module.sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    assert auth_module.main(["--auth-state", str(tmp_path / "a.json")]) == 0
+    assert calls[-1]["wait_for_login"] is True
+
+    monkeypatch.setattr(auth_module.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    assert auth_module.main(["--auth-state", str(tmp_path / "b.json"), "--wait"]) == 0
+    assert calls[-1]["wait_for_login"] is True
+
+
+@pytest.mark.asyncio
+async def test_auth_state_exposes_reauthenticate_command_and_server_instructions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_browser(monkeypatch, _FakePage())
+    settings = Settings(base_url="https://courses.example.test", backend_mode="browser", auth_state_path=tmp_path / "missing.json", storage_root=tmp_path)
+    service = BrowserDeadlineService(settings)
+    state = await service.authentication_state()
+    assert isinstance(state["reauthenticate_command"], str)
+    assert "uit-mcp-login" in state["reauthenticate_command"]
+    server = build_mcp_server(settings=settings, browser_deadlines=service)
+    assert "reauthenticate_command" in server.instructions
+    assert "uit-mcp-login --wait" in server.instructions
